@@ -16,16 +16,25 @@ const clock = new Intl.DateTimeFormat(undefined, {
   timeZone: ZONE,
 });
 const colors = ["#3878bf", "#dc8c37", "#008878", "#ac619d", "#7165ac", "#9a7147"];
-const displayEnergy = (wh) =>
-  wh === null ? "Incomplete" : formatNumber.format(wh / 1000) + " kWh";
+function displayEnergy({ wh, complete }) {
+  if (wh === null) return "No data";
+  const energy = formatNumber.format(wh / 1000) + " kWh";
+  return complete ? energy : energy + " · Partial";
+}
 const isoDay = (time) => new Date(time).toISOString().slice(0, 10);
-const today = () => {
-  const parts = new Intl.DateTimeFormat("en", {
-    timeZone: ZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(Date.now());
+let calendarZone;
+let calendarFormatter;
+const today = (zone) => {
+  if (calendarZone !== zone) {
+    calendarZone = zone;
+    calendarFormatter = new Intl.DateTimeFormat("en", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+  }
+  const parts = calendarFormatter.formatToParts(Date.now());
   const part = (type) => parts.find((p) => p.type === type).value;
   return [part("year"), part("month"), part("day")].join("-");
 };
@@ -124,11 +133,12 @@ async function readEnergy(hass, meters, range, current) {
             throw new Error("The meter readings are out of alignment.");
           const coverage = series.coverage[j];
           meter.values.push(
-            coverage?.state === "observed" &&
+            ["observed", "partial"].includes(coverage?.state) &&
+              coverage.sample_count > 0 &&
               coverage.live === false &&
               coverage.clipped === false &&
               Number.isFinite(value)
-              ? value
+              ? { wh: value, complete: coverage.state === "observed" }
               : null,
           );
         });
@@ -138,23 +148,27 @@ async function readEnergy(hass, meters, range, current) {
   return closedEnd;
 }
 
-function total(values) {
-  if (!values.length || values.some((value) => value === null)) return null;
-  return values.reduce((sum, value) => sum + value, 0);
+// Completeness is relative to the full calendar window, including open slots.
+function subtotal(readings, expected = readings.length) {
+  let wh = null;
+  let complete = readings.length === expected && expected > 0;
+  for (const reading of readings) {
+    if (reading && reading.wh !== null) wh = (wh ?? 0) + reading.wh;
+    if (!reading?.complete) complete = false;
+  }
+  return { wh, complete };
 }
 
-function residual(meter) {
-  // Subtract direct children within each interval; grandchildren already belong to their parent.
-  let sum = 0;
+function residual(meter, expected) {
   let over = false;
-  for (const [index, value] of meter.values.entries()) {
+  const readings = meter.values.map((parent, index) => {
     const children = meter.children.map((child) => child.values[index]);
-    if (value === null || children.some((n) => n === null)) return { value: null, over };
-    const remainder = value - children.reduce((a, b) => a + b, 0);
-    sum += remainder;
-    if (remainder < -1e-8) over = true;
-  }
-  return { value: meter.values.length ? sum : null, over };
+    if (!parent?.complete || children.some((child) => !child?.complete)) return null;
+    const wh = parent.wh - children.reduce((sum, child) => sum + child.wh, 0);
+    if (wh < -1e-8) over = true;
+    return { wh, complete: true };
+  });
+  return { ...subtotal(readings, expected), over };
 }
 
 function element(tag, text, className) {
@@ -194,17 +208,43 @@ class TimescaleEnergyPanel extends HTMLElement {
     this.header = element("header");
     this.main = element("main");
     this.main.setAttribute("aria-live", "polite");
-    shadow.append(style, this.header, this.main);
+    this.footer = element("footer");
+    shadow.append(style, this.header, this.main, this.footer);
     this.period = "day";
     this.bucket = 2;
-    this.day = isoDay(Date.parse(today()) - DAY);
     this.generation = 0;
   }
 
+  get siteToday() {
+    return today(this.ha?.config?.time_zone || ZONE);
+  }
+
+  get day() {
+    return this.selectedDay || this.siteToday;
+  }
+
   connectedCallback() {
+    // Keep deliberate selections on reload and browser history entries. A plain
+    // sidebar link opens today's Day view in the Home Assistant site timezone.
+    const params = new URLSearchParams(location.search);
+    const period = params.get("period");
+    this.period = ["day", "week", "month"].includes(period) ? period : "day";
+    this.bucket = this.period === "day" ? 2 : 48;
     this.controls();
+    this.date.value = params.get("date") || "";
+    this.selectedDay = this.date.validity.rangeUnderflow ? null : this.date.value || null;
     this.load();
   }
+
+  saveSelection() {
+    const url = new URL(location.href);
+    if (this.selectedDay) url.searchParams.set("date", this.selectedDay);
+    else url.searchParams.delete("date");
+    if (this.period === "day") url.searchParams.delete("period");
+    else url.searchParams.set("period", this.period);
+    history.replaceState(history.state, "", url);
+  }
+
   disconnectedCallback() {
     this.generation++;
   }
@@ -215,7 +255,8 @@ class TimescaleEnergyPanel extends HTMLElement {
       !this.ha;
     this.ha = value;
     if (this.menu) this.menu.hass = value;
-    if (changed && this.isConnected) this.load();
+    if (this.isConnected && this.date && (changed || this.date.max !== this.siteToday))
+      this.load();
   }
   set narrow(value) {
     this.toggleAttribute("narrow", Boolean(value));
@@ -228,7 +269,8 @@ class TimescaleEnergyPanel extends HTMLElement {
     this.menu.narrow = this.hasAttribute("narrow");
     const title = element("div", undefined, "title");
     title.append(this.menu, element("h1", "Timescale Energy"));
-    const controls = element("div", undefined, "controls");
+    const controls = element("nav", undefined, "controls");
+    controls.setAttribute("aria-label", "Energy period navigation");
     const rangeSelect = select(
       "Period",
       [
@@ -240,41 +282,38 @@ class TimescaleEnergyPanel extends HTMLElement {
       (value) => {
         this.period = value;
         this.bucket = value === "day" ? 2 : 48;
-        this.controls();
+        this.saveSelection();
         this.load();
       },
     );
     const changeDay = (direction) => {
-      this.day = dateRange(this.day, this.period, direction).first;
-      this.controls();
+      this.selectedDay = dateRange(this.day, this.period, direction).first;
+      this.saveSelection();
       this.load();
     };
-    const label = element("label", "Date");
     const date = element("input");
+    this.date = date;
     date.type = "date";
+    date.setAttribute("aria-label", "Date");
     date.min = "1970-01-02";
-    date.max = today();
+    date.max = this.siteToday;
     date.value = this.day;
     date.addEventListener("change", () => {
       if (date.value && date.validity.valid) {
-        this.day = date.value;
-        this.controls();
+        this.selectedDay = date.value;
+        this.saveSelection();
         this.load();
+      } else {
+        date.value = this.day;
       }
     });
-    label.append(date);
     const next = button("Next period", () => changeDay(1), "›");
-    next.disabled = dateRange(this.day, this.period, 1).first > today();
+    this.next = next;
     const prev = button("Previous period", () => changeDay(-1), "‹");
-    prev.disabled = dateRange(this.day, this.period, -1).first < date.min;
-    controls.append(
-      rangeSelect,
-      prev,
-      label,
-      next,
-      button("Refresh", () => this.load()),
-    );
-    this.header.replaceChildren(title, controls);
+    this.prev = prev;
+    controls.append(rangeSelect.querySelector("select"), prev, date, next);
+    this.header.replaceChildren(title, button("Refresh", () => this.load()));
+    this.footer.replaceChildren(controls);
   }
 
   message(title, detail) {
@@ -284,6 +323,11 @@ class TimescaleEnergyPanel extends HTMLElement {
   }
 
   async load() {
+    this.date.max = this.siteToday;
+    if (this.ha?.config && this.selectedDay > this.date.max) this.selectedDay = null;
+    this.date.value = this.day;
+    this.next.disabled = dateRange(this.day, this.period, 1).first > this.date.max;
+    this.prev.disabled = dateRange(this.day, this.period, -1).first < this.date.min;
     const generation = ++this.generation;
     const current = () => this.isConnected && generation === this.generation;
     this.data = undefined;
@@ -327,7 +371,8 @@ class TimescaleEnergyPanel extends HTMLElement {
       element("div", bounds + " · " + ZONE, "dates"),
       element("h2", "Electricity usage"),
     );
-    const amount = total(tree.roots.map((m) => total(m.values)));
+    const expected = (range.end - range.start) / HALF_HOUR;
+    const amount = subtotal(tree.roots.map((m) => subtotal(m.values, expected)));
     summary.append(element("strong", displayEnergy(amount), "headline"));
     const captions = ["Total across independent grid feeds."];
     if (closedEnd < range.end)
@@ -340,8 +385,8 @@ class TimescaleEnergyPanel extends HTMLElement {
               "."
           : "Waiting for the first interval to close.",
       );
-    if (amount === null && closedEnd > range.start)
-      captions.push("Some feed readings are missing or partial.");
+    if (!amount.complete && amount.wh !== null)
+      captions.push("Partial totals include only measured usage.");
     summary.append(element("p", captions.join(" ")));
     const chart = element("section", undefined, "card");
     const chartHead = element("div", undefined, "card-head");
@@ -361,10 +406,10 @@ class TimescaleEnergyPanel extends HTMLElement {
         },
       ),
     );
-    chart.append(chartHead, ...usageChart(tree.roots, range, this.bucket));
+    chart.append(chartHead, ...usageChart(tree.roots, range, this.bucket, closedEnd));
     const sources = element("section", undefined, "card");
     sources.append(element("h2", "Meter breakdown"));
-    const feedResidual = total(tree.roots.map((m) => residual(m).value));
+    const feedResidual = subtotal(tree.roots.map((m) => residual(m, expected)));
     sources.append(element("p", "Untracked at grid feeds: " + displayEnergy(feedResidual)));
     const table = element("table");
     const head = table.createTHead().insertRow();
@@ -382,11 +427,11 @@ class TimescaleEnergyPanel extends HTMLElement {
           depth ? "Under " + tree.meters.find((m) => m.id === meter.parent).label : "Grid feed",
         ),
       );
-      const remainder = residual(meter);
+      const remainder = residual(meter, expected);
       row.append(
         name,
-        element("td", displayEnergy(total(meter.values))),
-        element("td", meter.children.length || !depth ? displayEnergy(remainder.value) : "—"),
+        element("td", displayEnergy(subtotal(meter.values, expected))),
+        element("td", meter.children.length || !depth ? displayEnergy(remainder) : "—"),
       );
       if (remainder.over) {
         row.className = "warning";
@@ -395,7 +440,7 @@ class TimescaleEnergyPanel extends HTMLElement {
     }
     sources.append(
       table,
-      element("p", "Untracked is the meter reading left after its direct downstream meters."),
+      element("p", "Untracked uses intervals with complete readings for the meter and every direct downstream meter."),
     );
     if (mismatch)
       sources.append(
@@ -405,17 +450,17 @@ class TimescaleEnergyPanel extends HTMLElement {
   }
 }
 
-function usageChart(roots, range, size) {
+function usageChart(roots, range, size, closedEnd) {
   const groups = [];
   const step = size * HALF_HOUR;
   let peak = 0;
   for (let time = range.start, i = 0; time < range.end; time += step, i += size) {
-    const values = roots.map((m) => {
-      const slice = m.values.slice(i, i + size);
-      return slice.length === size && !slice.some((n) => n < 0) ? total(slice) : null;
+    const values = roots.map((meter) => {
+      const readings = meter.values.slice(i, i + size);
+      return subtotal(readings.map((r) => (r && r.wh < 0 ? null : r)), size);
     });
-    const sum = total(values);
-    if (sum !== null) peak = Math.max(peak, sum);
+    const sum = subtotal(values);
+    if (sum.wh !== null) peak = Math.max(peak, sum.wh);
     groups.push({ time, values, sum });
   }
   const width = 600,
@@ -428,7 +473,7 @@ function usageChart(roots, range, size) {
     return node;
   };
   svg.setAttribute("viewBox", "0 0 650 155");
-  svg.setAttribute("role", "img");
+  svg.setAttribute("role", "group");
   svg.setAttribute("aria-label", "Stacked grid usage in kilowatt-hours");
   const ceiling = peak || 1000;
   for (const fraction of [0, 0.5, 1]) {
@@ -445,54 +490,47 @@ function usageChart(roots, range, size) {
   const label = (time) => (size === 48 ? formatDay.format(time) : clock.format(time));
   const barWidth = width / groups.length;
   let gaps = false;
+  let partial = false;
   groups.forEach(({ time, values, sum }, i) => {
     const x = 44 + i * barWidth;
-    const group = shape("g", {});
-    if (sum === null) {
-      const pending = time + step > Date.now();
-      gaps ||= !pending;
-      group.append(
-        shape(
-          "title",
-          {},
-          formatDay.format(time) +
-            " " +
-            clock.format(time) +
-            (pending ? " · Open interval" : " · Missing or invalid readings"),
-        ),
-        shape(
-          "text",
-          { x: x + barWidth / 2, y: 126, "text-anchor": "middle" },
-          pending ? "·" : "×",
-        ),
-      );
-    } else {
-      let y = 128;
-      values.forEach((value, j) => {
-        const h = (height * value) / ceiling;
-        y -= h;
-        const rect = shape("rect", {
-          x,
-          y,
-          width: barWidth * 0.86,
-          height: h,
-          fill: colors[j % colors.length],
-        });
-        rect.append(
-          shape(
-            "title",
-            {},
-            roots[j].label +
-              " · " +
-              formatDay.format(time) +
-              " " +
-              clock.format(time) +
-              " · " +
-              displayEnergy(value),
-          ),
-        );
-        group.append(rect);
+    const stamp = formatDay.format(time) + " " + clock.format(time);
+    const open = time >= closedEnd;
+    const status = open ? "Open interval" : displayEnergy(sum);
+    const group = shape("g", { "aria-label": stamp + " · " + status, role: "group" });
+    group.append(shape("title", {}, stamp + " · " + status));
+    let y = 128;
+    values.forEach((reading, j) => {
+      if (reading.wh === null) return;
+      const h = (height * reading.wh) / ceiling;
+      y -= h;
+      const rect = shape("rect", {
+        x,
+        y,
+        width: barWidth * 0.86,
+        height: h,
+        fill: colors[j % colors.length],
       });
+      const description = roots[j].label + " · " + stamp + " · " + displayEnergy(reading);
+      rect.append(shape("title", {}, description));
+      group.append(rect);
+    });
+    let marker = "";
+    if (sum.wh === null) {
+      gaps ||= !open;
+      if (!open && size === 48) marker = "×";
+    } else {
+      if (sum.wh === 0) marker = "0";
+      if (!sum.complete) {
+        partial = true;
+        marker += "*";
+      }
+    }
+    if (marker) {
+      group.append(shape("text", {
+        x: x + barWidth * 0.43,
+        y: Math.max(8, y - 3),
+        "text-anchor": "middle",
+      }, marker));
     }
     svg.append(group);
   });
@@ -507,7 +545,12 @@ function usageChart(roots, range, size) {
     legend.append(item);
   });
   const result = [svg, legend];
-  if (gaps) result.push(element("p", "× Missing, partial or negative feed readings."));
+  if (partial)
+    result.push(element("p", "* Partial — measured usage for the available feeds and intervals."));
+  if (gaps) {
+    const detail = size === 48 ? "× No usable readings for this day." : "Gaps show intervals without usable readings.";
+    result.push(element("p", detail));
+  }
   return result;
 }
 

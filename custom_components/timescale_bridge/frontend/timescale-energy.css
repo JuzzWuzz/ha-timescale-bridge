@@ -1,7 +1,8 @@
 :host {
-  display: block;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   height: 100%;
-  overflow: auto;
+  min-height: 0;
   color: var(--primary-text-color, #202124);
   background: var(--primary-background-color, #f5f6f8);
   font-family: var(--ha-font-family-body, Roboto, Arial, sans-serif);
@@ -42,11 +43,39 @@ h2 {
   font-weight: 550;
 }
 main {
-  max-width: 1080px;
-  margin: auto;
-  padding: clamp(10px, 2vw, 28px);
+  min-height: 0;
+  overflow: auto;
+  align-content: start;
+  padding: clamp(10px, 2vw, 28px) max(clamp(10px, 2vw, 28px), calc((100% - 1080px) / 2));
   display: grid;
   gap: 16px;
+}
+footer {
+  display: flex;
+  justify-content: center;
+  padding: 8px max(8px, env(safe-area-inset-right)) max(12px, var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+.controls {
+  width: fit-content;
+  max-width: 100%;
+  justify-content: center;
+  padding: 6px;
+  border-radius: var(--ha-border-radius-pill, 999px);
+  background: var(--card-background-color, white);
+  box-shadow: var(--ha-view-footer-box-shadow, var(--ha-box-shadow-l, 0 3px 12px #0003));
+}
+.controls button, .controls select, .controls input {
+  min-height: 44px;
+  border: 0;
+  border-radius: 22px;
+}
+.controls button {
+  min-width: 44px;
+  font-size: 1.4rem;
+}
+.controls select, .controls input {
+  font-size: 0.9rem;
+  color-scheme: inherit;
 }
 .card {
   background: var(--ha-card-background, var(--card-background-color, white));
@@ -176,12 +205,8 @@ small {
   main {
     gap: 10px;
   }
-  header {
-    align-items: flex-start;
-    flex-direction: column;
-  }
   .controls {
-    gap: 5px;
+    gap: 0;
   }
   label {
     flex-wrap: wrap;

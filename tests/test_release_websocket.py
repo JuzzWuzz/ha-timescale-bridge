@@ -4,6 +4,7 @@ The legacy 2025 environment skips this module. All database calls are mocked;
 the official plugin blocks external sockets and DNS, permitting only loopback.
 """
 
+import re
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -225,7 +226,9 @@ async def test_sidebar_lifecycle(hass, hass_ws_client, hass_client, database):
         custom = panel["config"]["_panel_custom"]
         assert custom["name"] == "timescale-energy-panel"
         url = custom["module_url"]
-        assert url == "/timescale_bridge_static/0.3.0-beta.1/timescale-energy-panel.js"
+        assert re.fullmatch(
+            r"/timescale_bridge_static/[^/]+-[0-9a-f]{12}/timescale-energy-panel\.js", url
+        )
         http = await hass_client()
         for path, marker in (
             (url, 'customElements.define("timescale-energy-panel"'),

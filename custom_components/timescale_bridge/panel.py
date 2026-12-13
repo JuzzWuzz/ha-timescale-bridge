@@ -1,5 +1,6 @@
 """Serve the integration's local frontend and manage its sidebar registration."""
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -16,7 +17,10 @@ _LOGGER = logging.getLogger(__name__)
 
 def _asset_path():
     version = json.loads((_ROOT / "manifest.json").read_text())["version"]
-    return f"/timescale_bridge_static/{version}"
+    digest = hashlib.sha256()
+    for name in ("timescale-energy-panel.js", "timescale-energy.css"):
+        digest.update((_ROOT / "frontend" / name).read_bytes())
+    return f"/timescale_bridge_static/{version}-{digest.hexdigest()[:12]}"
 
 
 async def async_add_panel(hass):
