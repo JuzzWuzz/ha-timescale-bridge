@@ -4,7 +4,7 @@ A Home Assistant custom integration for the documented TimescaleDB schema exposi
 through authenticated HA WebSocket commands. No entities, MQTT dependency, Recorder replacement,
 database writes, primary fallback, or database access from cards.
 
-The **v0.3.0-beta.2** prerelease updates the **Timescale Energy** sidebar with floating date controls and measured subtotals for partially observed periods. It uses the electricity meters saved in the integration and reads their history through the bridge. Existing config entries, YAML adoption and custom cards continue to use the same configuration and WebSocket commands.
+The **v0.3.0-beta.3** prerelease updates the **Timescale Energy** sidebar with floating date controls and measured subtotals for partially observed periods. It uses the electricity meters saved in the integration and reads their history through the bridge. Existing config entries, YAML adoption and custom cards continue to use the same configuration and WebSocket commands.
 
 ## Install from Marketplace / HACS
 
@@ -17,7 +17,7 @@ after installation leaves the installed files in place but prevents future downl
    `https://github.com/JuzzWuzz/ha-timescale-bridge`. Choose **Integration** if prompted and
    install/download **Timescale Bridge**. A GitHub connection may be required for custom repositories.
    In older HACS, use **Custom repositories**, the same URL, and category **Integration**.
-2. For the sidebar beta, enable prereleases for this repository and select **v0.3.0-beta.2**. On an existing installation, redownload that version over the installed component. Marketplace installs the complete `custom_components/timescale_bridge/` directory.
+2. For the sidebar beta, enable prereleases for this repository and select **v0.3.0-beta.3**. On an existing installation, redownload that version over the installed component. Marketplace installs the complete `custom_components/timescale_bridge/` directory.
 3. Restart HA and refresh the browser after installing or updating. On a new installation, open **Settings → Devices & services → Add integration → Timescale Bridge**.
 4. Enter the Read Replica hostname, port, database, read-only role and password. Keep **verify-full** unless your installation explicitly requires unencrypted transport. HA verifies the replica before saving.
 
