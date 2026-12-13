@@ -246,6 +246,7 @@ class TimescaleEnergyPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this.dockEvents?.abort();
     this.generation++;
   }
   set hass(value) {
@@ -269,23 +270,15 @@ class TimescaleEnergyPanel extends HTMLElement {
     this.menu.narrow = this.hasAttribute("narrow");
     const title = element("div", undefined, "title");
     title.append(this.menu, element("h1", "Timescale Energy"));
-    const controls = element("nav", undefined, "controls");
+    const controls = element("ha-card", undefined, "controls");
+    controls.setAttribute("role", "navigation");
     controls.setAttribute("aria-label", "Energy period navigation");
-    const rangeSelect = select(
-      "Period",
-      [
-        ["day", "Day"],
-        ["week", "Week"],
-        ["month", "Month"],
-      ],
-      this.period,
-      (value) => {
-        this.period = value;
-        this.bucket = value === "day" ? 2 : 48;
-        this.saveSelection();
-        this.load();
-      },
-    );
+    const icon = (name) => {
+      const node = element("ha-icon");
+      node.setAttribute("icon", "mdi:" + name);
+      node.setAttribute("aria-hidden", "true");
+      return node;
+    };
     const changeDay = (direction) => {
       this.selectedDay = dateRange(this.day, this.period, direction).first;
       this.saveSelection();
@@ -307,11 +300,73 @@ class TimescaleEnergyPanel extends HTMLElement {
         date.value = this.day;
       }
     });
-    const next = button("Next period", () => changeDay(1), "›");
+    const picker = element("label", undefined, "date-picker");
+    this.dateTitle = element("span", undefined, "date-title");
+    picker.append(icon("calendar-month"), this.dateTitle, date);
+    const goNow = () => {
+      this.selectedDay = null;
+      this.saveSelection();
+      this.load();
+    };
+    const now = button("Now", goNow);
+    now.className = "now";
+    const prev = button("Previous period", () => changeDay(-1));
+    const next = button("Next period", () => changeDay(1));
+    prev.replaceChildren(icon("chevron-left"));
+    next.replaceChildren(icon("chevron-right"));
     this.next = next;
-    const prev = button("Previous period", () => changeDay(-1), "‹");
     this.prev = prev;
-    controls.append(rangeSelect.querySelector("select"), prev, date, next);
+
+    const more = element("details", undefined, "more");
+    const trigger = element("summary");
+    trigger.setAttribute("aria-label", "More period options");
+    trigger.title = "More period options";
+    trigger.append(icon("dots-vertical"));
+    const choices = element("fieldset");
+    choices.append(element("legend", "Period"));
+    const close = () => {
+      more.open = false;
+      trigger.focus();
+    };
+    for (const period of ["day", "week", "month"]) {
+      const label = element("label");
+      const input = element("input");
+      input.type = "radio";
+      input.name = "period";
+      input.checked = period === this.period;
+      input.addEventListener("change", () => {
+        this.period = period;
+        this.bucket = period === "day" ? 2 : 48;
+        this.saveSelection();
+        this.load();
+      });
+      label.append(input, period[0].toUpperCase() + period.slice(1));
+      choices.append(label);
+    }
+    const menuNow = button("Now", () => {
+      goNow();
+      close();
+    });
+    menuNow.className = "menu-now";
+    choices.append(menuNow);
+    choices.addEventListener("click", (event) => {
+      if (event.target instanceof HTMLInputElement) close();
+    });
+    more.append(trigger, choices);
+    more.addEventListener("keydown", (event) => {
+      if (more.open && event.key === "Escape") {
+        event.preventDefault();
+        close();
+      }
+    });
+    more.addEventListener("focusout", (event) => {
+      if (!more.contains(event.relatedTarget)) more.open = false;
+    });
+    this.dockEvents = new AbortController();
+    document.addEventListener("pointerdown", (event) => {
+      if (!event.composedPath().includes(more)) more.open = false;
+    }, { capture: true, signal: this.dockEvents.signal });
+    controls.append(picker, now, prev, next, more);
     this.header.replaceChildren(title, button("Refresh", () => this.load()));
     this.footer.replaceChildren(controls);
   }
@@ -326,6 +381,14 @@ class TimescaleEnergyPanel extends HTMLElement {
     this.date.max = this.siteToday;
     if (this.ha?.config && this.selectedDay > this.date.max) this.selectedDay = null;
     this.date.value = this.day;
+    const range = dateRange(this.day, this.period);
+    const options = this.period === "month" ? { month: "long" } : { day: "numeric", month: "short" };
+    if (this.period === "day") options.weekday = "short";
+    if (this.day.slice(0, 4) !== this.siteToday.slice(0, 4)) options.year = "numeric";
+    const formatter = new Intl.DateTimeFormat(this.ha?.locale?.language, { ...options, timeZone: ZONE });
+    this.dateTitle.textContent = this.period === "week"
+      ? formatter.formatRange(range.start, range.end - 1) : formatter.format(range.start);
+    this.date.title = this.dateTitle.textContent;
     this.next.disabled = dateRange(this.day, this.period, 1).first > this.date.max;
     this.prev.disabled = dateRange(this.day, this.period, -1).first < this.date.min;
     const generation = ++this.generation;
@@ -337,7 +400,6 @@ class TimescaleEnergyPanel extends HTMLElement {
     }
     this.message("Loading electricity usage…", "Reading your configured meters.");
     try {
-      const range = dateRange(this.day, this.period);
       const topology = await this.ha.callWS({ type: "timescale_bridge/topology" });
       if (!current()) return;
       const tree = meterTree(topology);

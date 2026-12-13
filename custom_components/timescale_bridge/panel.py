@@ -43,6 +43,7 @@ async def async_add_panel(hass):
             frontend_url_path=PATH,
             webcomponent_name="timescale-energy-panel",
             sidebar_title="Timescale Energy",
+            handle_safe_area=True,
             sidebar_icon="mdi:lightning-bolt",
             module_url=f"{hass.data[_ASSETS]}/timescale-energy-panel.js",
         )
