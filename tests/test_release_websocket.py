@@ -233,6 +233,7 @@ async def test_sidebar_lifecycle(hass, hass_ws_client, hass_client, database):
         for path, marker in (
             (url, 'customElements.define("timescale-energy-panel"'),
             (url.replace("-panel.js", ".css"), ":host"),
+            (url.replace("timescale-energy-panel.js", "energy-calendar.js"), "createCalendar"),
         ):
             response = await http.get(path)
             assert response.status == 200

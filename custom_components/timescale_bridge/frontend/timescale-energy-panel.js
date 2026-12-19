@@ -1,3 +1,5 @@
+import { createCalendar } from "./energy-calendar.js";
+
 // Electricity meters report Wh. All displayed periods use the same 30-minute delta series.
 const HALF_HOUR = 1_800_000;
 const DAY = 48 * HALF_HOUR;
@@ -207,7 +209,6 @@ class TimescaleEnergyPanel extends HTMLElement {
     style.href = new URL("./timescale-energy.css", import.meta.url).href;
     this.header = element("header");
     this.main = element("main");
-    this.main.setAttribute("aria-live", "polite");
     this.footer = element("footer");
     shadow.append(style, this.header, this.main, this.footer);
     this.period = "day";
@@ -248,6 +249,7 @@ class TimescaleEnergyPanel extends HTMLElement {
   disconnectedCallback() {
     this.dockEvents?.abort();
     this.generation++;
+    this.stopMotion?.();
   }
   set hass(value) {
     const changed =
@@ -291,18 +293,17 @@ class TimescaleEnergyPanel extends HTMLElement {
     date.min = "1970-01-02";
     date.max = this.siteToday;
     date.value = this.day;
-    date.addEventListener("change", () => {
-      if (date.value && date.validity.valid) {
-        this.selectedDay = date.value;
-        this.saveSelection();
-        this.load();
-      } else {
-        date.value = this.day;
-      }
-    });
-    const picker = element("label", undefined, "date-picker");
+    const picker = element("button");
+    picker.type = "button";
+    picker.className = "date-picker";
+    this.picker = picker;
     this.dateTitle = element("span", undefined, "date-title");
-    picker.append(icon("calendar-month"), this.dateTitle, date);
+    picker.append(icon("calendar-month"), this.dateTitle);
+    const calendar = createCalendar(picker, date, () => this.siteToday, (day) => {
+      this.selectedDay = day;
+      this.saveSelection();
+      this.load();
+    });
     const goNow = () => {
       this.selectedDay = null;
       this.saveSelection();
@@ -366,13 +367,17 @@ class TimescaleEnergyPanel extends HTMLElement {
     document.addEventListener("pointerdown", (event) => {
       if (!event.composedPath().includes(more)) more.open = false;
     }, { capture: true, signal: this.dockEvents.signal });
-    controls.append(picker, now, prev, next, more);
+    controls.append(picker, now, prev, next, more, calendar);
     this.header.replaceChildren(title, button("Refresh", () => this.load()));
     this.footer.replaceChildren(controls);
   }
 
   message(title, detail) {
+    this.stopMotion?.();
+    this.view = null;
+    this.data = null;
     const card = element("section", undefined, "card message");
+    card.setAttribute("role", "status");
     card.append(element("h2", title), element("p", detail));
     this.main.replaceChildren(card);
   }
@@ -388,17 +393,26 @@ class TimescaleEnergyPanel extends HTMLElement {
     const formatter = new Intl.DateTimeFormat(this.ha?.locale?.language, { ...options, timeZone: ZONE });
     this.dateTitle.textContent = this.period === "week"
       ? formatter.formatRange(range.start, range.end - 1) : formatter.format(range.start);
-    this.date.title = this.dateTitle.textContent;
+    this.picker.dataset.day = this.day;
+    this.picker.setAttribute("aria-label", "Choose date, " + this.dateTitle.textContent);
     this.next.disabled = dateRange(this.day, this.period, 1).first > this.date.max;
     this.prev.disabled = dateRange(this.day, this.period, -1).first < this.date.min;
     const generation = ++this.generation;
     const current = () => this.isConnected && generation === this.generation;
-    this.data = undefined;
     if (!this.ha?.connected) {
       this.message("Waiting for Home Assistant", "Readings will load when connected.");
       return;
     }
-    this.message("Loading electricity usage…", "Reading your configured meters.");
+    if (this.view) {
+      const previous = this.data.range;
+      const shown = formatDay.formatRange(previous.start, previous.end - 1);
+      const requested = formatDay.formatRange(range.start, range.end - 1);
+      this.view.caption.textContent = "Showing " + shown + " · Loading " + requested + "…";
+      this.view.groupBy.disabled = true;
+      this.view.svg.setAttribute("aria-busy", "true");
+    } else {
+      this.message("Loading electricity usage…", "Reading your configured meters.");
+    }
     try {
       const topology = await this.ha.callWS({ type: "timescale_bridge/topology" });
       if (!current()) return;
@@ -412,7 +426,7 @@ class TimescaleEnergyPanel extends HTMLElement {
       }
       const closedEnd = await readEnergy(this.ha, tree.meters, range, current);
       if (!current()) return;
-      this.data = { tree, range, closedEnd };
+      this.data = { tree, range, closedEnd, period: this.period };
       this.renderData();
     } catch (error) {
       if (current())
@@ -450,25 +464,6 @@ class TimescaleEnergyPanel extends HTMLElement {
     if (!amount.complete && amount.wh !== null)
       captions.push("Partial totals include only measured usage.");
     summary.append(element("p", captions.join(" ")));
-    const chart = element("section", undefined, "card");
-    const chartHead = element("div", undefined, "card-head");
-    chartHead.append(
-      element("h2", "Grid usage"),
-      select(
-        "Group by",
-        [
-          [1, "Half hour"],
-          [2, "Hour"],
-          [48, "Day"],
-        ],
-        this.bucket,
-        (value) => {
-          this.bucket = Number(value);
-          this.renderData();
-        },
-      ),
-    );
-    chart.append(chartHead, ...usageChart(tree.roots, range, this.bucket, closedEnd));
     const sources = element("section", undefined, "card");
     sources.append(element("h2", "Meter breakdown"));
     const feedResidual = subtotal(tree.roots.map((m) => residual(m, expected)));
@@ -508,9 +503,53 @@ class TimescaleEnergyPanel extends HTMLElement {
       sources.append(
         element("p", "Downstream usage exceeds its parent in one or more intervals.", "warning"),
       );
-    this.main.replaceChildren(summary, chart, sources);
+    if (!this.view) {
+      const card = element("section", undefined, "card");
+      const head = element("div", undefined, "card-head");
+      const group = select("Group by", [[1, "Half hour"], [2, "Hour"], [48, "Day"]],
+        this.bucket, (value) => {
+          this.bucket = Number(value);
+          this.renderData();
+        });
+      const caption = element("p", undefined, "chart-period");
+      caption.setAttribute("role", "status");
+      const legend = element("div");
+      head.append(element("h2", "Grid usage"), group);
+      card.append(head, caption, legend);
+      this.view = { card, caption, groupBy: group.querySelector("select"), legend };
+      this.main.replaceChildren(summary, card, sources);
+    } else {
+      this.view.summary.replaceWith(summary);
+      this.view.sources.replaceWith(sources);
+    }
+    const view = this.view;
+    view.summary = summary;
+    view.sources = sources;
+    view.groupBy.disabled = false;
+    view.groupBy.value = this.bucket;
+    view.caption.textContent = bounds;
+    const [next, ...details] = usageChart(tree.roots, range, this.bucket, closedEnd);
+    const topology = JSON.stringify(tree.rows.map(({ meter }) => [meter.id, meter.parent]));
+    const animate = view.period === "day" && this.data.period === "day" &&
+      view.date !== range.first && view.bucket === this.bucket && view.topology === topology &&
+      !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this.stopMotion?.();
+    if (animate) {
+      this.stopMotion = transitionDayChart(view.svg, next);
+    } else {
+      if (view.svg) view.svg.replaceWith(next);
+      else view.legend.before(next);
+      view.svg = next;
+      this.stopMotion = null;
+    }
+    view.svg.removeAttribute("aria-busy");
+    view.legend.replaceChildren(...details);
+    Object.assign(view, { date: range.first, period: this.data.period, bucket: this.bucket, topology });
   }
 }
+
+const PLOT_HEIGHT = 120;
+const PLOT_BASE = 8 + PLOT_HEIGHT;
 
 function usageChart(roots, range, size, closedEnd) {
   const groups = [];
@@ -525,8 +564,7 @@ function usageChart(roots, range, size, closedEnd) {
     if (sum.wh !== null) peak = Math.max(peak, sum.wh);
     groups.push({ time, values, sum });
   }
-  const width = 600,
-    height = 120;
+  const width = 600;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   const shape = (tag, attributes, text) => {
     const node = document.createElementNS(svg.namespaceURI, tag);
@@ -538,13 +576,14 @@ function usageChart(roots, range, size, closedEnd) {
   svg.setAttribute("role", "group");
   svg.setAttribute("aria-label", "Stacked grid usage in kilowatt-hours");
   const ceiling = peak || 1000;
+  svg.dataset.ceiling = ceiling;
   for (const fraction of [0, 0.5, 1]) {
-    const y = 8 + height * (1 - fraction);
+    const y = 8 + PLOT_HEIGHT * (1 - fraction);
     svg.append(
       shape("line", { x1: 44, x2: 644, y1: y, y2: y, class: "grid" }),
       shape(
         "text",
-        { x: 38, y: y + 4, "text-anchor": "end" },
+        { x: 38, y: y + 4, "text-anchor": "end", "data-tick": fraction },
         formatNumber.format((ceiling * fraction) / 1000),
       ),
     );
@@ -558,14 +597,15 @@ function usageChart(roots, range, size, closedEnd) {
     const stamp = formatDay.format(time) + " " + clock.format(time);
     const open = time >= closedEnd;
     const status = open ? "Open interval" : displayEnergy(sum);
-    const group = shape("g", { "aria-label": stamp + " · " + status, role: "group" });
+    const group = shape("g", { "data-slot": i * size, "aria-label": stamp + " · " + status, role: "group" });
     group.append(shape("title", {}, stamp + " · " + status));
-    let y = 128;
+    let y = PLOT_BASE;
     values.forEach((reading, j) => {
       if (reading.wh === null) return;
-      const h = (height * reading.wh) / ceiling;
+      const h = (PLOT_HEIGHT * reading.wh) / ceiling;
       y -= h;
       const rect = shape("rect", {
+        "data-feed": roots[j].id,
         x,
         y,
         width: barWidth * 0.86,
@@ -597,8 +637,8 @@ function usageChart(roots, range, size, closedEnd) {
     svg.append(group);
   });
   svg.append(
-    shape("text", { x: 44, y: 149 }, label(range.start)),
-    shape("text", { x: 644, y: 149, "text-anchor": "end" }, label(range.end - step)),
+    shape("text", { x: 44, y: 149, "data-bound": "start" }, label(range.start)),
+    shape("text", { x: 644, y: 149, "data-bound": "end", "text-anchor": "end" }, label(range.end - step)),
   );
   const legend = element("ul");
   roots.forEach((m, i) => {
@@ -614,6 +654,82 @@ function usageChart(roots, range, size, closedEnd) {
     result.push(element("p", detail));
   }
   return result;
+}
+
+// Slot and feed identify a visual bar only. All values, timestamps, coverage and
+// accessible labels come from the newly completed query before any frame is drawn.
+function transitionDayChart(svg, next) {
+  const slots = new Map([...svg.querySelectorAll("g")].map(g => [g.dataset.slot, g]));
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  const startScale = Number(svg.dataset.ceiling);
+  const endScale = Number(next.dataset.ceiling);
+  const segments = [];
+  const markers = [];
+  let instantPeak = 0;
+  let hasMatch = false;
+  for (const target of next.querySelectorAll("g")) {
+    const group = slots.get(target.dataset.slot);
+    const bars = new Map([...group.querySelectorAll("rect")].map(r => [r.dataset.feed, r]));
+    const finalBars = [...target.querySelectorAll("rect")];
+    const sameCoverage = bars.size === finalBars.length && finalBars.every(r => bars.has(r.dataset.feed));
+    group.setAttribute("aria-label", target.getAttribute("aria-label"));
+    group.querySelector("title").textContent = target.querySelector("title").textContent;
+    group.querySelector("text")?.remove();
+    let top;
+    for (const end of finalBars) {
+      const key = end.dataset.feed;
+      const bar = bars.get(key) || end;
+      bars.delete(key);
+      const endY = Number(end.getAttribute("y"));
+      const endH = Number(end.getAttribute("height"));
+      // Interpolate in a common unit (screen units times axis maximum), then
+      // project onto the moving axis. Adjacent stack boundaries stay aligned.
+      const finalTop = (PLOT_BASE - endY) * endScale;
+      const finalHeight = endH * endScale;
+      const fromTop = sameCoverage ? (PLOT_BASE - Number(bar.getAttribute("y"))) * startScale : finalTop;
+      const fromHeight = sameCoverage ? Number(bar.getAttribute("height")) * startScale : finalHeight;
+      if (sameCoverage) hasMatch = true;
+      else {
+        // Switch the entire slot to its measured stack when feed coverage changes.
+        // Keep it on scale from the first frame, without inventing an earlier value.
+        instantPeak = Math.max(instantPeak, finalTop / PLOT_HEIGHT);
+        group.append(bar);
+      }
+      bar.firstChild.textContent = end.firstChild.textContent;
+      segments.push({ bar, fromTop, fromHeight, finalTop, finalHeight, endY, endH });
+      top = bar;
+    }
+    for (const missing of bars.values()) missing.remove();
+    const marker = target.querySelector("text");
+    if (marker) {
+      group.append(marker);
+      if (top) markers.push({ marker, top });
+    }
+  }
+  const endLabels = next.querySelectorAll("text[data-bound]");
+  svg.querySelectorAll("text[data-bound]").forEach((label, i) => {
+    label.textContent = endLabels[i].textContent;
+  });
+  const ticks = [...svg.querySelectorAll("[data-tick]")];
+  const start = performance.now();
+  let frame;
+  function paint(now) {
+    const fraction = motion.matches ? 1 : Math.min(1, Math.max(0, (now - start) / 500));
+    const t = fraction * fraction * (3 - 2 * fraction);
+    const scale = fraction === 1 ? endScale : Math.max(instantPeak, startScale + (endScale - startScale) * t);
+    svg.dataset.ceiling = scale;
+    for (const tick of ticks)
+      tick.textContent = formatNumber.format(scale * Number(tick.dataset.tick) / 1000);
+    for (const { bar, fromTop, fromHeight, finalTop, finalHeight, endY, endH } of segments) {
+      bar.setAttribute("y", fraction === 1 ? endY : PLOT_BASE - (fromTop + (finalTop - fromTop) * t) / scale);
+      bar.setAttribute("height", fraction === 1 ? endH : (fromHeight + (finalHeight - fromHeight) * t) / scale);
+    }
+    for (const { marker, top } of markers)
+      marker.setAttribute("y", Math.max(8, Number(top.getAttribute("y")) - 3));
+    if (fraction < 1) frame = requestAnimationFrame(paint);
+  }
+  paint(hasMatch ? start : start + 500);
+  return () => cancelAnimationFrame(frame);
 }
 
 // An existing standalone resource may already provide this custom element.

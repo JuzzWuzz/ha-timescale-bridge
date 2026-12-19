@@ -18,7 +18,7 @@ _LOGGER = logging.getLogger(__name__)
 def _asset_path():
     version = json.loads((_ROOT / "manifest.json").read_text())["version"]
     digest = hashlib.sha256()
-    for name in ("timescale-energy-panel.js", "timescale-energy.css"):
+    for name in ("timescale-energy-panel.js", "energy-calendar.js", "timescale-energy.css"):
         digest.update((_ROOT / "frontend" / name).read_bytes())
     return f"/timescale_bridge_static/{version}-{digest.hexdigest()[:12]}"
 

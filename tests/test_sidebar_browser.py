@@ -1,6 +1,8 @@
 """Exercise the installed HA frontend with a loopback server and synthetic meters."""
 
+import asyncio
 import json
+import os
 import re
 import shutil
 import time
@@ -18,7 +20,8 @@ def hass_config_dir(hass_tmp_config_dir):
     return hass_tmp_config_dir
 
 
-pytestmark = pytest.mark.skipif(not shutil.which("chromium"), reason="requires Chromium")
+CHROMIUM = os.getenv("ENERGY_TEST_CHROMIUM") or shutil.which("chromium")
+pytestmark = pytest.mark.skipif(not CHROMIUM, reason="requires Chromium or Edge")
 
 
 @pytest.fixture
@@ -84,8 +87,8 @@ async def sidebar(request, hass, hass_client, hass_access_token, database, sampl
             token_type="Bearer",
         )
         async with playwright.async_playwright() as driver:
-            browser = await driver.chromium.launch(executable_path=shutil.which("chromium"))
-            page = await browser.new_page(timezone_id="America/Los_Angeles")
+            browser = await driver.chromium.launch(executable_path=CHROMIUM)
+            page = await browser.new_page(timezone_id="America/Los_Angeles", has_touch=True)
             # Johannesburg is Nov 18 while both UTC and the browser are Nov 17.
             await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-17T22:00:01+00:00"))
             await page.add_init_script(
@@ -97,7 +100,18 @@ async def sidebar(request, hass, hass_client, hass_access_token, database, sampl
             await page.locator('ha-sidebar a[href="/timescale-energy"]').click(timeout=12000)
             await playwright.expect(page).to_have_url(origin + "/timescale-energy")
             yield page, origin, entry, received
+            await page.evaluate(
+                """() => document.querySelector("home-assistant")?.hass?.connection?.close()"""
+            )
+            await hass.async_block_till_done()
             await browser.close()
+
+
+async def choose_date(nav, value):
+    await nav.get_by_role("button", name=re.compile("^Choose date")).click()
+    dialog = nav.get_by_role("dialog", name="Choose energy date")
+    await dialog.get_by_label("Date", exact=True).fill(value)
+    await dialog.get_by_role("button", name="Apply").click()
 
 
 async def choose_period(nav, period):
@@ -113,7 +127,7 @@ async def test_partial_coverage_in_sidebar(sidebar):
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-12-01T12:00:00+00:00"))
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(date).to_have_value("2026-12-01")
-    await date.fill("2026-11-18")
+    await choose_date(nav, "2026-11-18")
     await panel.get_by_label("Group by").select_option("2")
     await playwright.expect(panel.locator("svg rect")).to_have_count(32)
     await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
@@ -139,12 +153,12 @@ async def test_partial_coverage_in_sidebar(sidebar):
         await playwright.expect(absent.locator("text")).to_have_text("×")
         assert await absent.locator("rect").count() == 0
     await choose_period(nav, "day")
-    await date.fill("2026-11-19")
+    await choose_date(nav, "2026-11-19")
     await playwright.expect(panel.locator(".headline")).to_have_text("0 kWh")
-    await date.fill("2026-11-20")
+    await choose_date(nav, "2026-11-20")
     await playwright.expect(panel.locator(".headline")).to_have_text("No data")
     assert await panel.locator("svg rect").count() == 0
-    await date.fill("2026-11-21")
+    await choose_date(nav, "2026-11-21")
     await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
     await playwright.expect(groups.nth(12)).to_have_attribute(
         "aria-label", re.compile(r"0\.1 kWh · Partial$")
@@ -176,7 +190,7 @@ async def test_electricity_sidebar(sidebar, hass, database):
     await panel.get_by_label("Group by").select_option("1")
     assert await panel.locator("svg rect").count() == 2
 
-    await date.fill("2026-11-16")
+    await choose_date(nav, "2026-11-16")
     await panel.get_by_role("button", name="Refresh").click()
     await page.reload(wait_until="domcontentloaded")
     await playwright.expect(date).to_have_value("2026-11-16")
@@ -195,7 +209,7 @@ async def test_electricity_sidebar(sidebar, hass, database):
     await playwright.expect(
         panel.get_by_role("row", name="Branch Under Grid A 2.88 kWh 2.16 kWh")
     ).to_be_visible()
-    await panel.get_by_label("Date", exact=True).fill("2026-04-01")
+    await choose_date(nav, "2026-04-01")
     await choose_period(nav, "month")
     await playwright.expect(panel.locator(".headline")).to_have_text("216 kWh")
     assert await panel.locator("svg rect").count() == 60
@@ -233,7 +247,7 @@ async def test_electricity_sidebar(sidebar, hass, database):
     await page.goto(origin + "/timescale-energy", wait_until="domcontentloaded")
     await playwright.expect(date).to_have_value("2026-11-19")
     database.lookup.side_effect = TimeoutError()
-    await date.fill("2026-11-16")
+    await choose_date(nav, "2026-11-16")
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(panel.get_by_text("Electricity usage unavailable")).to_be_visible()
     hass.config_entries.async_update_entry(entry, options={"meters": []})
@@ -283,9 +297,8 @@ async def test_date_dock_stays_in_view(sidebar):
 
     await playwright.expect(dock.get_by_role("button", name="Now")).to_be_visible()
     await playwright.expect(dock.locator(".date-title")).to_contain_text("Nov")
-    date = dock.get_by_label("Date", exact=True)
-    await date.click()
-    assert await date.evaluate("input => input.matches(':open')")
+    await dock.get_by_role("button", name=re.compile("^Choose date")).click()
+    await playwright.expect(dock.get_by_role("dialog")).to_be_visible()
     await page.keyboard.press("Escape")
     await dock.get_by_label("More period options").click()
     await playwright.expect(dock.get_by_role("radio", name="Day")).to_be_checked()
@@ -311,7 +324,135 @@ async def test_date_dock_stays_in_view(sidebar):
     assert abs(initial - changed) > 60
     await check_position(390, 700, safe_bottom=34)
     await check_position(320, 700)
-    await dock.get_by_label("Date", exact=True).fill("2026-11-16")
+    await choose_date(dock, "2026-11-16")
     await dock.get_by_label("More period options").click()
     await dock.get_by_role("button", name="Now").click()
     await playwright.expect(dock.get_by_label("Date", exact=True)).to_have_value("2026-11-18")
+
+
+async def test_calendar_interactions(sidebar):
+    page, _, _, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    picker = panel.get_by_role("button", name=re.compile("^Choose date"))
+    calendar = panel.get_by_role("dialog", name="Choose energy date")
+    await picker.focus()
+    await page.keyboard.press("Enter")
+    await playwright.expect(calendar).to_be_visible()
+    await playwright.expect(
+        calendar.get_by_role("button", name=re.compile("November 18,"))
+    ).to_be_focused()
+    await page.keyboard.press("ArrowLeft")
+    await page.keyboard.press("Enter")
+    await playwright.expect(picker).to_be_focused()
+    await playwright.expect(picker).to_have_attribute("data-day", "2026-11-17")
+    await picker.click()
+    await calendar.get_by_role("button", name="Previous month").click()
+    await calendar.get_by_role("button", name=re.compile("October 5,")).click()
+    await playwright.expect(page).to_have_url(re.compile(r"date=2026-10-05"))
+    await picker.click()
+    await calendar.get_by_label("Date", exact=True).fill("2026-11-11")
+    await page.keyboard.press("Escape")
+    await playwright.expect(picker).to_be_focused()
+    await playwright.expect(picker).to_have_attribute("data-day", "2026-10-05")
+    await picker.click()
+    await page.mouse.click(3, 3)
+    await playwright.expect(calendar).not_to_be_visible()
+    await playwright.expect(picker).to_be_focused()
+    await page.set_viewport_size({"width": 320, "height": 700})
+    await picker.tap()
+    await calendar.get_by_role("button", name="Today").tap()
+    await playwright.expect(picker).to_have_attribute("data-day", "2026-11-18")
+    await playwright.expect(page).to_have_url(re.compile(r"/timescale-energy$"))
+    # An embedded engine that declines showModal still has an actionable date field.
+    await panel.locator("dialog").evaluate(
+        "dialog => { dialog.showModal = () => { throw new Error('Unavailable'); }; }"
+    )
+    await picker.tap()
+    await playwright.expect(calendar).to_be_in_viewport(ratio=1)
+    await calendar.get_by_label("Date", exact=True).fill("2026-11-12")
+    await calendar.get_by_role("button", name="Apply").tap()
+    await playwright.expect(picker).to_have_attribute("data-day", "2026-11-12")
+    await playwright.expect(picker).to_be_focused()
+
+
+async def test_day_transition_with_delayed_readings(sidebar, database, hass):
+    page, _, entry, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    nav = panel.get_by_role("navigation")
+    caption = panel.locator(".chart-period")
+    svg = panel.locator("svg[data-ceiling]")
+    bar = svg.locator('g[data-slot="0"] rect[data-feed="1"]')
+    await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-24T12:00:00+00:00"))
+    await choose_date(nav, "2026-11-16")
+    await playwright.expect(caption).to_have_text(re.compile("^Nov 16"))
+    await playwright.expect(svg).to_have_attribute("data-ceiling", "300")
+    original = database.points.side_effect
+    arrived, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(query, series):
+        rows = await original(query, series)
+        if query.start == datetime.fromisoformat("2026-11-17T00:00:00+02:00"):
+            arrived.set()
+            await release.wait()
+            if series["id"] == 1:
+                for i, row in enumerate(rows):
+                    row["value"] = 40 if i < 2 else 250
+        return rows
+
+    database.points.side_effect = delayed
+    await bar.evaluate("""bar => {
+      window.firstBar = bar;
+      window.chartFrames = [];
+      const svg = bar.closest("svg");
+      const panel = svg.getRootNode();
+      function sample() {
+        window.chartFrames.push([svg.isConnected && panel.contains(bar),
+          Number(bar.getAttribute("height")), Number(svg.dataset.ceiling), performance.now()]);
+        if (window.chartFrames.length < 240 && Number(svg.dataset.ceiling) !== 600)
+          requestAnimationFrame(sample);
+      }
+      sample();
+    }""")
+    await nav.get_by_role("button", name="Next period").click()
+    await asyncio.wait_for(arrived.wait(), 5)
+    await playwright.expect(caption).to_have_text(re.compile(r"Showing Nov 16.*Loading Nov 17"))
+    await playwright.expect(bar).to_have_attribute("height", "80")
+    await playwright.expect(panel.locator(".headline")).to_have_text("7.2 kWh")
+    await playwright.expect(panel.get_by_label("Group by")).to_be_disabled()
+    release.set()
+    await playwright.expect(svg).to_have_attribute("data-ceiling", "600")
+    await playwright.expect(bar).to_have_attribute("height", "16")
+    assert await bar.evaluate("el => el === window.firstBar")
+    frames = await page.evaluate("window.chartFrames")
+    assert all(connected for connected, *_ in frames)
+    moving = [t for _, h, scale, t in frames if 16 < h < 80 and 300 < scale < 600]
+    assert len(moving) >= 2 and moving[-1] - moving[0] > 200
+    await playwright.expect(bar.locator("title")).to_contain_text("Nov 17, 2026")
+
+    # Leave one response in flight, navigate again, then allow the older response to finish.
+    await nav.get_by_role("button", name="Previous period").click()
+    await playwright.expect(caption).to_have_text(re.compile("^Nov 16"))
+    release.clear()
+    arrived.clear()
+    await nav.get_by_role("button", name="Next period").click()
+    await asyncio.wait_for(arrived.wait(), 5)
+    await nav.get_by_role("button", name="Next period").click()
+    await playwright.expect(caption).to_have_text(re.compile("^Nov 18"))
+    release.set()
+    await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
+    await playwright.expect(svg.locator('g[data-slot="16"] rect')).to_have_count(0)
+    await page.emulate_media(reduced_motion="reduce")
+    await nav.get_by_role("button", name="Previous period").click()
+    await playwright.expect(caption).to_have_text(re.compile("^Nov 17"))
+    assert await bar.get_attribute("height") == "16"
+    assert await svg.get_attribute("data-ceiling") == "600"
+
+    # A new topology must not animate a different feed into an old feed's slot.
+    await page.emulate_media(reduced_motion="no-preference")
+    await svg.evaluate("svg => { window.previousPlot = svg; }")
+    retained = [m for m in entry.options["meters"] if m["series_id"] != 2]
+    hass.config_entries.async_update_entry(entry, options={"meters": retained})
+    await nav.get_by_role("button", name="Previous period").click()
+    await playwright.expect(caption).to_have_text(re.compile("^Nov 16"))
+    assert await svg.evaluate("svg => svg !== window.previousPlot")
+    await playwright.expect(svg.locator("rect[data-feed='2']")).to_have_count(0)
