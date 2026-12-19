@@ -51,7 +51,7 @@ See [observed results and limits](docs/verification.md#pre-install-interval-and-
 
 ### Electricity meters
 
-Open **Timescale Energy → Configure meters** as an administrator. The list shows independent grid feeds and their downstream devices. Choose **Add meter**, search for a Timescale energy series by name or ID, and select its upstream meter. Choose **None — independent grid feed** for a separately metered incoming supply. Leave the display name blank on a new meter to use its catalog name.
+Open **Timescale Energy → Configure meters** as an administrator. The list shows independent grid feeds and their downstream devices. Choose **Add meter**, search for a Timescale energy series by name or ID, and select its upstream meter. Choose **None — independent grid feed** for a separately metered incoming supply. The sidebar fills **Display name** with the capitalized series name in muted text. Edit it to save a custom name, or clear it to follow the selected series again.
 
 Select a row to rename it, change its energy series, or move its branch. Changing a series keeps downstream devices attached to the same meter. Moving a downstream meter to grid level requires confirmation because it will count as an independent feed in historical views as well. Move or remove downstream devices before removing a parent, then confirm removal. The same settings are available through **Settings → Devices & services → Timescale Bridge → Configure**.
 

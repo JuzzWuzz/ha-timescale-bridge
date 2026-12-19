@@ -120,6 +120,12 @@ def _meter_paths(nodes, exclude=None):
     return paths
 
 
+def _humanize(text):
+    """Capitalize word initials without losing acronyms or mixed-case names."""
+    words = text.replace("_", " ").replace("-", " ").split()
+    return " ".join(word[0].upper() + word[1:] for word in words)
+
+
 async def _energy_choices(bridge, assigned):
     """Read catalog metadata in keyset pages; never fetch historical samples."""
     choices = {}
@@ -130,18 +136,23 @@ async def _energy_choices(bridge, assigned):
             sid = row["id"]
             if sid in assigned or row["metric"] != "energy":
                 continue
-            device = " ".join(row["device"].replace("_", " ").split()) or f"Series #{sid}"
-            subtype = " ".join((row["subtype"] or "").replace("_", " ").split())
+            device = _humanize(row["device"]) or f"Series #{sid}"
+            subtype = _humanize(row["subtype"] or "")
             choices[sid] = (device, f"{device} · {subtype}" if subtype else device)
         after = page["next_after_id"]
     return dict(sorted(choices.items(), key=lambda item: (item[1][1].casefold(), item[0])))
 
 
-def _replace_meter(meters, previous, series, label, parent):
+def _replace_meter(meters, previous, series, label, parent, *, automatic):
     """Swap one catalog binding and its direct children's series-based links together."""
     nodes = {n["series_id"]: n for n in meters}
     old = nodes.get(previous, {})
     node = {**old, "series_id": series, "label": label, "parent_id": parent}
+    # Retain a resolved label for the topology API and earlier versions.
+    if automatic:
+        node["auto_label"] = True
+    else:
+        node.pop("auto_label", None)
     # Legacy rows have an implicit logical ID equal to their original series.
     # A freed series can be assigned again, but its old meter keeps its identity.
     if old:
@@ -237,9 +248,13 @@ class MeterOptions(config_entries.OptionsFlow):
                     self.catalog = await _energy_choices(bridge, nodes.keys() - {self.selected})
         except CONNECTION_ERRORS:
             return self.async_abort(reason="cannot_connect")
+        # Pass the plain default separately from the selector's subtype and ID.
+        names = {str(sid): name for sid, (name, _) in self.catalog.items()}
         choices = {str(sid): f"{name} (#{sid})" for sid, (_, name) in self.catalog.items()}
         if old and str(self.selected) not in choices:
             choices[str(self.selected)] = f"{old['label']} (#{self.selected}, unavailable)"
+            if old.get("auto_label"):
+                names[str(self.selected)] = old["label"]
         if not choices:
             return self.async_abort(reason="no_series")
         parents = {
@@ -261,8 +276,9 @@ class MeterOptions(config_entries.OptionsFlow):
             if self.meters != self.initial:
                 return self.async_abort(reason="stale")
             label = user_input.get("label", "").strip()
-            if not label and not old:
-                label = self.catalog[sid][0]
+            automatic = not label
+            if automatic:
+                label = names.get(str(sid))
             if label:
                 parent = user_input["parent"]
                 if old.get("parent_id") is not None and parent == "grid" and not confirmed:
@@ -274,6 +290,7 @@ class MeterOptions(config_entries.OptionsFlow):
                     sid,
                     label,
                     None if parent == "grid" else int(parent),
+                    automatic=automatic,
                 )
                 return self._save(updated)
             errors["label"] = "empty_label"
@@ -286,10 +303,13 @@ class MeterOptions(config_entries.OptionsFlow):
         return self.async_show_form(
             step_id=step,
             errors=errors,
+            description_placeholders=names,
             data_schema=vol.Schema(
                 {
                     series: _select(choices),
-                    vol.Optional("label", default=old.get("label", "")): str,
+                    vol.Optional(
+                        "label", default="" if old.get("auto_label") else old.get("label", "")
+                    ): str,
                     parent_field: _select(parents),
                 }
             ),

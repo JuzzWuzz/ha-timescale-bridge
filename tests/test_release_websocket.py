@@ -203,7 +203,7 @@ async def test_frontend_http_forms(hass, hass_client, hass_read_only_access_toke
         assert denied.status in (401, 403)
         picker = await post(path, {"next_step_id": "add"})
         assert picker["step_id"] == "add"
-        assert "meter a" in str(picker["data_schema"])
+        assert "Meter A" in str(picker["data_schema"])
         missing = await client.post(
             base + path, json={"series": "1", "label": "Load", "parent": "999"}
         )

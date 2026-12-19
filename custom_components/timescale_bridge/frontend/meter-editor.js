@@ -201,8 +201,9 @@ export function openMeterEditor(panel, trigger) {
     const form = el("form");
     const label = el("input");
     label.value = fields.label.default || "";
-    label.required = !!meter;
-    label.placeholder = "Use the series name";
+    label.className = "meter-name";
+    let automatic = !label.value;
+    const names = result.description_placeholders;
     const field = (text, control) => {
       const wrap = el("label", text);
       wrap.append(control);
@@ -217,16 +218,41 @@ export function openMeterEditor(panel, trigger) {
     search.placeholder = "Search by name or series ID";
     search.setAttribute("aria-label", "Search energy series");
     let selected = fields.series.default || "";
+    const counts = new Map();
+    for (const option of options) {
+      const name = names[option.value];
+      counts.set(name, (counts.get(name) || 0) + 1);
+    }
+    function syncName() {
+      const name = names[series.value];
+      label.placeholder = name || "Use the series name";
+      label.classList.toggle("automatic", automatic);
+      if (automatic) label.value = name || "";
+    }
+    label.addEventListener("input", () => {
+      automatic = !label.value.trim();
+      label.classList.toggle("automatic", automatic);
+    });
+    // Allow clearing and retyping without inserting text under the caret.
+    label.addEventListener("blur", syncName);
     function filter() {
-      const term = search.value.trim().toLocaleLowerCase();
+      const term = search.value.trim().replace(/[_\s-]+/g, " ").toLocaleLowerCase();
       const hits = options.filter(o => o.label.toLocaleLowerCase().includes(term));
       series.replaceChildren(new Option(hits.length ? "Choose an energy series" : "No matches", ""));
-      for (const o of hits) series.add(new Option(o.label, o.value));
+      for (const option of hits) {
+        const name = names[option.value];
+        const display = name && counts.get(name) === 1 ? name : option.label;
+        series.add(new Option(display, option.value));
+      }
       series.value = hits.some(o => o.value === selected) ? selected : "";
+      syncName();
     }
     filter();
     search.addEventListener("input", filter);
-    series.addEventListener("change", () => { selected = series.value; });
+    series.addEventListener("change", () => {
+      selected = series.value;
+      syncName();
+    });
     const parent = el("select");
     parent.required = true;
     if (!fields.parent.default) parent.add(new Option("Choose an upstream meter or grid level", ""));
@@ -240,7 +266,9 @@ export function openMeterEditor(panel, trigger) {
       actions(back(), save));
     form.addEventListener("submit", event => {
       event.preventDefault();
-      run(() => submitStep({ label: label.value, series: series.value, parent: parent.value }, meter));
+      // An omitted field would reapply the old options-flow default on edit.
+      const data = { series: series.value, parent: parent.value, label: automatic ? "" : label.value };
+      run(() => submitStep(data, meter));
     });
     body.append(form);
     if (meter) body.append(button("Remove meter", () => run(() => start("remove", meter)), "meter-remove"));

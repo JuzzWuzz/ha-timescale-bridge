@@ -492,13 +492,18 @@ async def test_configure_meter_hierarchy(sidebar, sample):
     series = editor.get_by_label("Energy series", exact=True)
     assert await series.locator("option").all_text_contents() == [
         "Choose an energy series",
-        "Studio meter · Import (#81)",
+        "Studio Meter",
     ]
     await series.select_option("81")
     await editor.get_by_label("Upstream meter").select_option("4")
     await editor.get_by_role("button", name="Save meter").click()
-    await playwright.expect(editor.get_by_role("button", name="Edit Studio meter")).to_be_visible()
-    assert entry.options["meters"][-1] == {"label": "Studio meter", "series_id": 81, "parent_id": 4}
+    await playwright.expect(editor.get_by_role("button", name="Edit Studio Meter")).to_be_visible()
+    assert entry.options["meters"][-1] == {
+        "label": "Studio Meter",
+        "series_id": 81,
+        "parent_id": 4,
+        "auto_label": True,
+    }
 
     await page.set_viewport_size({"width": 375, "height": 760})
     await page.emulate_media(color_scheme="dark")
@@ -674,3 +679,75 @@ async def test_day_grouping_and_coverage_layout(sidebar):
     await playwright.expect(group).to_have_value("48")
     await choose_period(nav, "day")
     await playwright.expect(group).to_have_value("1")
+
+
+async def test_meter_name_defaults_and_overrides(sidebar, sample):
+    page, _, entry, _ = sidebar
+    sample["catalog"].extend(
+        [
+            dict(id=81, device="garden__path_lights", metric="energy", subtype=""),
+            dict(id=82, device="utility-room_LED", metric="energy", subtype="import"),
+            dict(id=83, device="solar_pump", metric="energy", subtype="channel_a"),
+            dict(id=84, device="solar_pump", metric="energy", subtype="channel_b"),
+        ]
+    )
+    panel = page.locator("timescale-energy-panel")
+    await panel.get_by_role("button", name="Configure meters").click()
+    editor = panel.get_by_role("dialog")
+    await editor.get_by_role("button", name="Add meter").click()
+    label = editor.get_by_label("Display name")
+    series = editor.get_by_label("Energy series", exact=True)
+    search = editor.get_by_role("searchbox")
+    save = editor.get_by_role("button", name="Save meter")
+    await playwright.expect(series.locator("option")).to_have_text(
+        [
+            "Choose an energy series",
+            "Garden Path Lights",
+            "Solar Pump · Channel A (#83)",
+            "Solar Pump · Channel B (#84)",
+            "Utility Room LED",
+        ]
+    )
+    await search.fill("garden_path")
+    await series.select_option("81")
+    await playwright.expect(label).to_have_value("Garden Path Lights")
+    await label.focus()
+    assert await label.evaluate(
+        "el => getComputedStyle(el).color === getComputedStyle(el, '::placeholder').color"
+    )
+    await search.fill("")
+    await series.select_option("82")
+    await playwright.expect(label).to_have_value("Utility Room LED")
+    await editor.get_by_label("Upstream meter").select_option("1")
+    await save.click()
+    await editor.get_by_role("button", name="Edit Utility Room LED").click()
+    await playwright.expect(label).to_have_value("Utility Room LED")
+    assert entry.options["meters"][-1]["auto_label"] is True
+    await page.emulate_media(color_scheme="dark")
+    await search.fill("#83")
+    await series.select_option("83")
+    await playwright.expect(label).to_have_value("Solar Pump")
+    await label.press("End")
+    await label.press_sequentially(" A")
+    await playwright.expect(label).to_have_value("Solar Pump A")
+    assert await label.evaluate(
+        """el => getComputedStyle(el).color !== getComputedStyle(el, '::placeholder').color
+          && getComputedStyle(el).color === getComputedStyle(el.closest('dialog')).color"""
+    )
+    await search.fill("")
+    await series.select_option("84")
+    await playwright.expect(label).to_have_value("Solar Pump A")
+    await save.click()
+    await editor.get_by_role("button", name="Edit Solar Pump A").click()
+    assert "auto_label" not in entry.options["meters"][-1]
+    await series.select_option("81")
+    await playwright.expect(label).to_have_value("Solar Pump A")
+    await label.fill("")
+    await label.blur()
+    await playwright.expect(label).to_have_value("Garden Path Lights")
+    await save.click()
+    await playwright.expect(
+        editor.get_by_role("button", name="Edit Garden Path Lights")
+    ).to_be_visible()
+    assert entry.options["meters"][-1]["auto_label"] is True
+    assert entry.options["meters"][-1]["parent_id"] == 1

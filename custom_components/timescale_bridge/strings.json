@@ -59,7 +59,7 @@
         },
         "data_description": {
           "parent": "Choose the meter that includes this usage, or None for an independent grid feed.",
-          "label": "Leave blank to use the name from the series."
+          "label": "Leave blank to use the capitalized series name."
         }
       },
       "edit": {
@@ -82,7 +82,8 @@
           "parent": "Upstream meter"
         },
         "data_description": {
-          "parent": "Choose the meter that includes this usage, or None for an independent grid feed."
+          "parent": "Choose the meter that includes this usage, or None for an independent grid feed.",
+          "label": "Clear the display name to use the capitalized series name."
         }
       },
       "confirm_remove": {
