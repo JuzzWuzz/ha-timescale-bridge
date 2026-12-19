@@ -179,9 +179,10 @@ async def test_electricity_sidebar(sidebar, hass, database):
     date = nav.get_by_label("Date", exact=True)
     await playwright.expect(date).to_have_value("2026-11-18")
     await playwright.expect(nav.get_by_role("button", name="Next period")).to_be_disabled()
-    await playwright.expect(
-        panel.get_by_text("Waiting for the first interval", exact=False)
-    ).to_be_visible()
+    await playwright.expect(panel.locator(".headline")).to_have_text("No data")
+    await playwright.expect(panel.locator("svg > g").first).to_have_attribute(
+        "aria-label", re.compile("Open interval$")
+    )
     assert "0 kWh" not in await panel.locator(".headline").inner_text()
     assert await panel.locator("svg rect").count() == 0
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-17T22:35:00+00:00"))
@@ -204,7 +205,8 @@ async def test_electricity_sidebar(sidebar, hass, database):
         )
         for url, status in received
     )
-    assert await panel.locator("svg rect").count() == 48
+    await playwright.expect(panel.get_by_label("Group by")).to_have_value("1")
+    assert await panel.locator("svg rect").count() == 96
     await playwright.expect(panel.get_by_text("Untracked at grid feeds: 4.32 kWh")).to_be_visible()
     await playwright.expect(
         panel.get_by_role("row", name="Branch Under Grid A 2.88 kWh 2.16 kWh")
@@ -250,6 +252,9 @@ async def test_electricity_sidebar(sidebar, hass, database):
     await choose_date(nav, "2026-11-16")
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(panel.get_by_text("Electricity usage unavailable")).to_be_visible()
+    await playwright.expect(
+        panel.locator(".chart-period, svg[data-ceiling], .headline")
+    ).to_have_count(0)
     hass.config_entries.async_update_entry(entry, options={"meters": []})
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(panel.get_by_text("No electricity meters configured")).to_be_visible()
@@ -415,7 +420,9 @@ async def test_day_transition_with_delayed_readings(sidebar, database, hass):
     }""")
     await nav.get_by_role("button", name="Next period").click()
     await asyncio.wait_for(arrived.wait(), 5)
-    await playwright.expect(caption).to_have_text(re.compile(r"Showing Nov 16.*Loading Nov 17"))
+    await playwright.expect(caption).to_have_text("Nov 16, 2026")
+    await playwright.expect(bar.locator("title")).to_contain_text("Nov 16, 2026")
+    await playwright.expect(svg).to_have_attribute("aria-busy", "true")
     await playwright.expect(bar).to_have_attribute("height", "80")
     await playwright.expect(panel.locator(".headline")).to_have_text("7.2 kWh")
     await playwright.expect(panel.get_by_label("Group by")).to_be_disabled()
@@ -616,3 +623,54 @@ async def test_read_only_user_can_view_but_cannot_open_editor(sidebar, hass_read
         await view.evaluate("document.querySelector('home-assistant').hass.connection.close()")
     finally:
         await reader.close()
+
+
+async def test_day_grouping_and_coverage_layout(sidebar):
+    page, origin, _, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    group = panel.get_by_label("Group by")
+    nav = panel.get_by_role("navigation")
+    # Re-establish the test clock after direct URL navigation.
+    await page.goto(origin + "/timescale-energy?date=2026-11-18&period=day&group=day")
+    await playwright.expect(group).to_have_value("2")
+    await page.clock.set_fixed_time(datetime.fromisoformat("2026-12-19T12:00:00+00:00"))
+    await panel.get_by_role("button", name="Refresh").click()
+    await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
+    assert "group=day" not in page.url
+    assert await group.locator("option").all_text_contents() == ["Half hour", "Hour"]
+    await playwright.expect(
+        panel.get_by_role("row", name=re.compile(r"Grid A Grid feed 3.2 kWh · Partial"))
+    ).to_be_visible()
+    await playwright.expect(panel.locator("svg > g").nth(8)).to_have_attribute(
+        "aria-label", re.compile("No data$")
+    )
+    await playwright.expect(panel.locator("svg > g").nth(8).locator("rect")).to_have_count(0)
+
+    summary = panel.locator("section:has(.headline)")
+    chart = panel.locator("section:has(.chart-period)")
+    for section in [summary, chart]:
+        await playwright.expect(section.locator("p:not(.chart-period)")).to_have_count(0)
+    before = await chart.bounding_box()
+
+    await choose_date(nav, "2026-12-18")
+    await playwright.expect(panel.locator(".chart-period")).to_have_text("Dec 18, 2026")
+    await playwright.expect(panel.locator(".headline")).to_have_text("7.2 kWh")
+    await playwright.expect(panel.get_by_text("Partial", exact=False)).to_have_count(0)
+    await playwright.expect(panel.locator("svg rect")).to_have_count(48)
+    after = await chart.bounding_box()
+    assert (before["y"], before["height"]) == (after["y"], after["height"])
+
+    for period in ["week", "month"]:
+        await choose_period(nav, period)
+        await playwright.expect(group).to_have_value("48")
+        assert await group.locator("option").all_text_contents() == ["Half hour", "Hour", "Day"]
+    await choose_period(nav, "day")
+    await playwright.expect(group).to_have_value("2")
+    assert await group.locator("option").all_text_contents() == ["Half hour", "Hour"]
+    await group.select_option("1")
+    await page.reload()
+    await playwright.expect(group).to_have_value("1")
+    await choose_period(nav, "week")
+    await playwright.expect(group).to_have_value("48")
+    await choose_period(nav, "day")
+    await playwright.expect(group).to_have_value("1")

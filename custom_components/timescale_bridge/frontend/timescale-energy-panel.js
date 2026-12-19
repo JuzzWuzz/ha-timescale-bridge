@@ -190,15 +190,17 @@ function button(label, action, symbol = label) {
   return node;
 }
 
-function select(label, values, selected, onChange) {
-  const wrapper = element("label", label);
-  const input = element("select");
-  input.setAttribute("aria-label", label);
-  for (const [value, text] of values) input.add(new Option(text, value));
-  input.value = selected;
-  input.addEventListener("change", () => onChange(input.value));
-  wrapper.append(input);
-  return wrapper;
+const intervals = [
+  { size: 1, key: "half-hour", label: "Half hour" },
+  { size: 2, key: "hour", label: "Hour" },
+  { size: 48, key: "day", label: "Day" },
+];
+const defaultBucket = period => period === "day" ? 2 : 48;
+const allowedIntervals = period => period === "day" ? intervals.slice(0, 2) : intervals;
+
+function bucketFor(period, value) {
+  return allowedIntervals(period).find(i => i.key === value || String(i.size) === String(value))?.size
+    ?? defaultBucket(period);
 }
 
 class TimescaleEnergyPanel extends HTMLElement {
@@ -213,7 +215,7 @@ class TimescaleEnergyPanel extends HTMLElement {
     this.footer = element("footer");
     shadow.append(style, this.header, this.main, this.footer);
     this.period = "day";
-    this.bucket = 2;
+    this.buckets = new Map();
     this.generation = 0;
   }
 
@@ -231,15 +233,30 @@ class TimescaleEnergyPanel extends HTMLElement {
     const params = new URLSearchParams(location.search);
     const period = params.get("period");
     this.period = ["day", "week", "month"].includes(period) ? period : "day";
-    this.bucket = this.period === "day" ? 2 : 48;
+    const stored = params.get("group") ?? params.get("bucket") ?? params.get("group_by");
+    this.bucket = bucketFor(this.period, stored);
+    this.buckets.set(this.period, this.bucket);
+    if (stored !== null) {
+      const url = new URL(location.href);
+      this.saveGrouping(url);
+      history.replaceState(history.state, "", url);
+    }
     this.controls();
     this.date.value = params.get("date") || "";
     this.selectedDay = this.date.validity.rangeUnderflow ? null : this.date.value || null;
     this.load();
   }
 
+  saveGrouping(url) {
+    url.searchParams.delete("bucket");
+    url.searchParams.delete("group_by");
+    if (this.bucket === defaultBucket(this.period)) url.searchParams.delete("group");
+    else url.searchParams.set("group", intervals.find(i => i.size === this.bucket).key);
+  }
+
   saveSelection() {
     const url = new URL(location.href);
+    this.saveGrouping(url);
     if (this.selectedDay) url.searchParams.set("date", this.selectedDay);
     else url.searchParams.delete("date");
     if (this.period === "day") url.searchParams.delete("period");
@@ -340,7 +357,7 @@ class TimescaleEnergyPanel extends HTMLElement {
       input.checked = period === this.period;
       input.addEventListener("change", () => {
         this.period = period;
-        this.bucket = period === "day" ? 2 : 48;
+        this.bucket = bucketFor(period, this.buckets.get(period));
         this.saveSelection();
         this.load();
       });
@@ -413,10 +430,6 @@ class TimescaleEnergyPanel extends HTMLElement {
       return;
     }
     if (this.view) {
-      const previous = this.data.range;
-      const shown = formatDay.formatRange(previous.start, previous.end - 1);
-      const requested = formatDay.formatRange(range.start, range.end - 1);
-      this.view.caption.textContent = "Showing " + shown + " · Loading " + requested + "…";
       this.view.groupBy.disabled = true;
       this.view.svg.setAttribute("aria-busy", "true");
     } else {
@@ -459,20 +472,6 @@ class TimescaleEnergyPanel extends HTMLElement {
     const expected = (range.end - range.start) / HALF_HOUR;
     const amount = subtotal(tree.roots.map((m) => subtotal(m.values, expected)));
     summary.append(element("strong", displayEnergy(amount), "headline"));
-    const captions = ["Total across independent grid feeds."];
-    if (closedEnd < range.end)
-      captions.push(
-        closedEnd > range.start
-          ? "Closed intervals through " +
-              formatDay.format(closedEnd - 1) +
-              " " +
-              clock.format(closedEnd) +
-              "."
-          : "Waiting for the first interval to close.",
-      );
-    if (!amount.complete && amount.wh !== null)
-      captions.push("Partial totals include only measured usage.");
-    summary.append(element("p", captions.join(" ")));
     const sources = element("section", undefined, "card");
     sources.append(element("h2", "Meter breakdown"));
     const feedResidual = subtotal(tree.roots.map((m) => residual(m, expected)));
@@ -515,17 +514,22 @@ class TimescaleEnergyPanel extends HTMLElement {
     if (!this.view) {
       const card = element("section", undefined, "card");
       const head = element("div", undefined, "card-head");
-      const group = select("Group by", [[1, "Half hour"], [2, "Hour"], [48, "Day"]],
-        this.bucket, (value) => {
-          this.bucket = Number(value);
-          this.renderData();
-        });
+      const group = element("label", "Group by");
+      const groupBy = element("select");
+      groupBy.setAttribute("aria-label", "Group by");
+      groupBy.addEventListener("change", () => {
+        this.bucket = bucketFor(this.period, groupBy.value);
+        this.buckets.set(this.period, this.bucket);
+        this.saveSelection();
+        this.renderData();
+      });
+      group.append(groupBy);
       const caption = element("p", undefined, "chart-period");
       caption.setAttribute("role", "status");
       const legend = element("div");
       head.append(element("h2", "Grid usage"), group);
       card.append(head, caption, legend);
-      this.view = { card, caption, groupBy: group.querySelector("select"), legend };
+      this.view = { card, caption, groupBy, legend };
       this.main.replaceChildren(summary, card, sources);
     } else {
       this.view.summary.replaceWith(summary);
@@ -534,10 +538,15 @@ class TimescaleEnergyPanel extends HTMLElement {
     const view = this.view;
     view.summary = summary;
     view.sources = sources;
+    if (view.period !== this.data.period) {
+      view.groupBy.replaceChildren(...allowedIntervals(this.data.period).map(
+        i => new Option(i.label, i.size),
+      ));
+    }
     view.groupBy.disabled = false;
     view.groupBy.value = this.bucket;
     view.caption.textContent = bounds;
-    const [next, ...details] = usageChart(tree.roots, range, this.bucket, closedEnd);
+    const [next, legend] = usageChart(tree.roots, range, this.bucket, closedEnd);
     const topology = JSON.stringify(tree.rows.map(({ meter }) => [meter.id, meter.parent]));
     const animate = view.period === "day" && this.data.period === "day" &&
       view.date !== range.first && view.bucket === this.bucket && view.topology === topology &&
@@ -552,7 +561,7 @@ class TimescaleEnergyPanel extends HTMLElement {
       this.stopMotion = null;
     }
     view.svg.removeAttribute("aria-busy");
-    view.legend.replaceChildren(...details);
+    view.legend.replaceChildren(legend);
     Object.assign(view, { date: range.first, period: this.data.period, bucket: this.bucket, topology });
   }
 }
@@ -599,8 +608,6 @@ function usageChart(roots, range, size, closedEnd) {
   }
   const label = (time) => (size === 48 ? formatDay.format(time) : clock.format(time));
   const barWidth = width / groups.length;
-  let gaps = false;
-  let partial = false;
   groups.forEach(({ time, values, sum }, i) => {
     const x = 44 + i * barWidth;
     const stamp = formatDay.format(time) + " " + clock.format(time);
@@ -627,14 +634,10 @@ function usageChart(roots, range, size, closedEnd) {
     });
     let marker = "";
     if (sum.wh === null) {
-      gaps ||= !open;
       if (!open && size === 48) marker = "×";
     } else {
       if (sum.wh === 0) marker = "0";
-      if (!sum.complete) {
-        partial = true;
-        marker += "*";
-      }
+      if (!sum.complete) marker += "*";
     }
     if (marker) {
       group.append(shape("text", {
@@ -655,14 +658,7 @@ function usageChart(roots, range, size, closedEnd) {
     item.style.setProperty("--feed-color", colors[i % colors.length]);
     legend.append(item);
   });
-  const result = [svg, legend];
-  if (partial)
-    result.push(element("p", "* Partial — measured usage for the available feeds and intervals."));
-  if (gaps) {
-    const detail = size === 48 ? "× No usable readings for this day." : "Gaps show intervals without usable readings.";
-    result.push(element("p", detail));
-  }
-  return result;
+  return [svg, legend];
 }
 
 // Slot and feed identify a visual bar only. All values, timestamps, coverage and

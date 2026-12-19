@@ -4,7 +4,7 @@ A Home Assistant custom integration for the documented TimescaleDB schema exposi
 through authenticated HA WebSocket commands. No entities, MQTT dependency, Recorder replacement,
 database writes, primary fallback, or database access from cards.
 
-The **v0.3.0-beta.4** prerelease updates the **Timescale Energy** sidebar with floating date controls and measured subtotals for partially observed periods. It uses the electricity meters saved in the integration and reads their history through the bridge. Existing config entries, YAML adoption and custom cards continue to use the same configuration and WebSocket commands.
+The **v0.3.0-beta.5** prerelease updates the **Timescale Energy** sidebar with a meter hierarchy editor and half-hour or hourly grouping in Day view. It uses the electricity meters saved in the integration and reads their history through the bridge. Existing config entries, YAML adoption and custom cards continue to use the same configuration and WebSocket commands.
 
 ## Install from Marketplace / HACS
 
@@ -17,7 +17,7 @@ after installation leaves the installed files in place but prevents future downl
    `https://github.com/JuzzWuzz/ha-timescale-bridge`. Choose **Integration** if prompted and
    install/download **Timescale Bridge**. A GitHub connection may be required for custom repositories.
    In older HACS, use **Custom repositories**, the same URL, and category **Integration**.
-2. For the sidebar beta, enable prereleases for this repository and select **v0.3.0-beta.4**. On an existing installation, redownload that version over the installed component. Marketplace installs the complete `custom_components/timescale_bridge/` directory.
+2. For the sidebar beta, enable prereleases for this repository and select **v0.3.0-beta.5**. On an existing installation, redownload that version over the installed component. Marketplace installs the complete `custom_components/timescale_bridge/` directory.
 3. Restart HA and refresh the browser after installing or updating. On a new installation, open **Settings → Devices & services → Add integration → Timescale Bridge**.
 4. Enter the Read Replica hostname, port, database, read-only role and password. Keep **verify-full** unless your installation explicitly requires unencrypted transport. HA verifies the replica before saving.
 
@@ -28,9 +28,13 @@ folder from the selected GitHub ref; no release ZIP asset is required for this l
 
 ## Timescale Energy
 
-Open **Timescale Energy** in the sidebar or go to `/timescale-energy`. The page opens on today in Home Assistant’s configured time zone. Open the calendar at the bottom to pick a date, use the overflow menu to switch between Day, Week and Month, or select **Now** to return to the current period. The calendar supports arrow keys, direct date entry, Today and Escape. While another period loads, the chart identifies the displayed and requested dates. Switching between days animates comparable feed bars in the same local time slots and respects reduced motion. Refreshing the page keeps your selection. **Refresh** reads the latest topology and historical data. A new installation with no meters shows directions to the integration's meter editor.
+Open **Timescale Energy** in the sidebar or go to `/timescale-energy`. The page opens on today in Home Assistant’s configured time zone. Open the calendar at the bottom to pick a date, use the overflow menu to switch between Day, Week and Month, or select **Now** to return to the current period. The calendar supports arrow keys, direct date entry, Today and Escape. While another period loads, the chart keeps its displayed date and readings together. Switching between days animates comparable feed bars in the same local time slots and respects reduced motion. Refreshing the page keeps your selection. **Refresh** reads the latest topology and historical data. A new installation with no meters shows directions to the integration's meter editor.
 
-The headline and stacked chart count independent grid feeds once. The breakdown shows each meter under its immediate parent. **Untracked** is what remains after subtracting that meter’s direct children in the same intervals. Negative residuals flag a mismatch for review. All three periods use the same 30-minute Wh deltas, grouped for display in kWh. The bridge uses Johannesburg calendar boundaries even when the browser is in another time zone. The current period runs through the latest closed half hour. Partly observed periods show the measured subtotal and a **Partial** label. Missing hours leave a gap. A day with no usable readings shows × in the daily chart, and measured zeroes show 0.
+The headline and stacked chart count independent grid feeds once. The breakdown shows each meter under its immediate parent. **Untracked** is what remains after subtracting that meter’s direct children in the same intervals. Negative residuals flag a mismatch for review. All three periods use the same 30-minute Wh deltas, grouped for display in kWh. The bridge uses Johannesburg calendar boundaries even when the browser is in another time zone. Day view defaults to hourly bars and also offers half-hour bars. A saved Day view with daily grouping opens at hourly resolution.
+
+- A fully covered total includes every expected interval and feed. **Partial** means the number is the measured subtotal for available readings. An asterisk marks a partly observed bar.
+- A closed interval with no usable readings leaves a gap. A fully missing day in a daily chart shows ×. A measured zero shows 0.
+- Open intervals are still in progress or in the future. They remain blank until they close. Before the first interval closes, the total shows **No data**.
 
 The integration registers and serves its bundled module automatically. If another panel owns the same path, the bridge logs a warning and continues serving its WebSocket API. Resolve the conflicting path, then reload the integration. Existing Lovelace resources can stay in place.
 
