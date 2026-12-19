@@ -1,3 +1,4 @@
+import { button as actionButton, iconButton, select } from "./ha-controls.js";
 // The sidebar renders the same admin options flow as Settings → Devices & services.
 const endpoint = "config/config_entries/options/flow";
 const el = (tag, text, cls) => {
@@ -7,9 +8,8 @@ const el = (tag, text, cls) => {
   return node;
 };
 const button = (text, fn, cls) => {
-  const node = el("button", text, cls);
-  node.type = "button";
-  node.addEventListener("click", fn);
+  const node = actionButton(text, fn, ["meter-primary", "meter-danger"].includes(cls) ? "accent" : "plain");
+  if (cls === "meter-remove" || cls === "meter-danger") node.variant = "danger";
   return node;
 };
 const reasons = {
@@ -20,38 +20,37 @@ const reasons = {
   no_meters: "There are no configured meters.",
 };
 
-export function openMeterEditor(panel, trigger) {
+export function openMeterEditor(panel, restoreFocus) {
   const hass = panel.ha;
   if (!hass.user?.is_admin) return;
-  const dialog = el("dialog", undefined, "meter-editor");
-  dialog.setAttribute("aria-labelledby", "meter-editor-heading");
+  const dialog = el("ha-dialog", undefined, "meter-editor");
+  dialog.accessibleLabel = "Configure meters";
   const title = el("h2", "Configure meters");
-  title.id = "meter-editor-heading";
+  title.slot = "headerTitle";
   title.tabIndex = -1;
-  const head = el("div", undefined, "meter-heading");
-  const close = button("×", () => dialog.close());
-  close.setAttribute("aria-label", "Close meter configuration");
-  head.append(title, close);
+  const close = iconButton("Close meter configuration", "close", () => {
+    if (!saving) dialog.open = false;
+  });
+  close.slot = "headerNavigationIcon";
   const body = el("div", undefined, "meter-body");
   const feedback = el("p", "", "meter-feedback");
   feedback.setAttribute("role", "status");
-  dialog.append(head, feedback, body);
-  panel.shadowRoot.append(dialog);
-  dialog.showModal();
-  title.focus();
   let entryId, flowId;
   let saving = false;
-  dialog.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
+  dialog.append(title, close, feedback, body);
+  panel.shadowRoot.append(dialog);
+  dialog.open = true;
   const dropFlow = (id = flowId) => {
     if (id === flowId) flowId = null;
     if (id) hass.callApi("DELETE", endpoint + "/" + id).catch(() => {});
   };
   const dispose = () => {
+    dialog.open = false;
     dropFlow();
     dialog.remove();
-    if (panel.isConnected) trigger.focus();
+    if (panel.isConnected) restoreFocus();
   };
-  dialog.addEventListener("close", dispose, { once: true });
+  dialog.addEventListener("closed", dispose, { once: true });
   const run = async (fn) => {
     if (body.inert) return;
     body.inert = true;
@@ -75,7 +74,7 @@ export function openMeterEditor(panel, trigger) {
     return hass.callApi("POST", endpoint + "/" + flowId, data);
   }
   async function submitStep(data, meter) {
-    saving = close.disabled = true;
+    saving = dialog.preventScrimClose = close.disabled = true;
     try {
       const result = await step(data);
       if (dialog.open) {
@@ -83,7 +82,7 @@ export function openMeterEditor(panel, trigger) {
         else await show(result, meter);
       }
     } finally {
-      saving = close.disabled = false;
+      saving = dialog.preventScrimClose = close.disabled = false;
     }
   }
   async function start(action, meter) {
@@ -150,14 +149,19 @@ export function openMeterEditor(panel, trigger) {
         const name = counts.get(meter.label) > 1 ? meter.label + " (#" + meter.series_id + ")" : meter.label;
         meter.path = prefix ? prefix + " › " + name : name;
         const li = el("li");
-        const row = button("", () => run(() => start("edit", meter)), "meter-row");
-        row.setAttribute("aria-label", "Edit " + name);
+        const row = actionButton("", () => run(() => start("edit", meter)), "outlined");
+        row.variant = "neutral";
+        row.className = "meter-row";
+        row.accessibleLabel = "Edit " + name;
         const icon = el("ha-icon");
         icon.setAttribute("icon", parent === null ? "mdi:transmission-tower" : "mdi:meter-electric");
         icon.setAttribute("aria-hidden", "true");
         const copy = el("span");
         copy.append(el("strong", name), el("small", parent === null ? "Independent grid feed" : "Under " + parentName));
-        const chevron = el("span", "›");
+        icon.slot = "start";
+        const chevron = el("ha-icon");
+        chevron.icon = "mdi:chevron-right";
+        chevron.slot = "end";
         chevron.setAttribute("aria-hidden", "true");
         row.append(icon, copy, chevron);
         li.append(row);
@@ -199,24 +203,23 @@ export function openMeterEditor(panel, trigger) {
     title.textContent = meter ? "Edit meter" : "Add meter";
     const fields = Object.fromEntries(result.data_schema.map(f => [f.name, f]));
     const form = el("form");
-    const label = el("input");
+    const label = el("ha-input");
+    label.label = "Display name";
     label.value = fields.label.default || "";
     label.className = "meter-name";
     let automatic = !label.value;
     const names = result.description_placeholders;
-    const field = (text, control) => {
-      const wrap = el("label", text);
-      wrap.append(control);
-      return wrap;
-    };
-    const series = el("select");
+    const series = select("Energy series", value => {
+      selected = value;
+      syncName();
+    });
     series.required = true;
-    series.setAttribute("aria-label", "Energy series");
     const options = fields.series.selector.select.options;
-    const search = el("input");
+    const search = el("ha-input");
+    search.label = "Search energy series";
     search.type = "search";
     search.placeholder = "Search by name or series ID";
-    search.setAttribute("aria-label", "Search energy series");
+    search.value = "";
     let selected = fields.series.default || "";
     const counts = new Map();
     for (const option of options) {
@@ -230,42 +233,43 @@ export function openMeterEditor(panel, trigger) {
       if (automatic) label.value = name || "";
     }
     label.addEventListener("input", () => {
-      automatic = !label.value.trim();
+      automatic = !label.value?.trim();
       label.classList.toggle("automatic", automatic);
     });
     // Allow clearing and retyping without inserting text under the caret.
     label.addEventListener("blur", syncName);
     function filter() {
-      const term = search.value.trim().replace(/[_\s-]+/g, " ").toLocaleLowerCase();
+      const term = (search.value || "").trim().replace(/[_\s-]+/g, " ").toLocaleLowerCase();
       const hits = options.filter(o => o.label.toLocaleLowerCase().includes(term));
-      series.replaceChildren(new Option(hits.length ? "Choose an energy series" : "No matches", ""));
-      for (const option of hits) {
+      series.options = hits.map(option => {
         const name = names[option.value];
-        const display = name && counts.get(name) === 1 ? name : option.label;
-        series.add(new Option(display, option.value));
-      }
+        return { value: option.value, label: name && counts.get(name) === 1 ? name : option.label };
+      });
+      series.disabled = !hits.length;
+      series.helper = hits.length ? "" : "No matches";
       series.value = hits.some(o => o.value === selected) ? selected : "";
       syncName();
     }
     filter();
     search.addEventListener("input", filter);
-    series.addEventListener("change", () => {
-      selected = series.value;
-      syncName();
-    });
-    const parent = el("select");
+    const parent = select("Upstream meter");
     parent.required = true;
-    if (!fields.parent.default) parent.add(new Option("Choose an upstream meter or grid level", ""));
-    for (const o of fields.parent.selector.select.options) parent.add(new Option(o.label, o.value));
+    parent.options = fields.parent.selector.select.options;
     parent.value = fields.parent.default || "";
-    const save = el("button", "Save meter", "meter-primary");
-    save.type = "submit";
-    const seriesGroup = el("fieldset", undefined, "series-field");
-    seriesGroup.append(el("legend", "Timescale energy series"), search, series);
-    form.append(field("Display name", label), seriesGroup, field("Upstream meter", parent),
-      actions(back(), save));
+    const save = button("Save meter", () => form.requestSubmit(), "meter-primary");
+    form.append(label, search, series, parent, actions(back(), save));
+    form.addEventListener("keydown", event => {
+      if (event.key === "Enter" && event.target === label) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
     form.addEventListener("submit", event => {
       event.preventDefault();
+      if (!series.value || !parent.value) {
+        feedback.textContent = !series.value ? "Choose an energy series." : "Choose an upstream meter or grid level.";
+        return;
+      }
       // An omitted field would reapply the old options-flow default on edit.
       const data = { series: series.value, parent: parent.value, label: automatic ? "" : label.value };
       run(() => submitStep(data, meter));
@@ -275,5 +279,5 @@ export function openMeterEditor(panel, trigger) {
   }
   run(list);
   // If HA unmounts the route, dispose of the unsaved native flow as well.
-  return () => { if (dialog.open) dialog.close(); };
+  return dispose;
 }

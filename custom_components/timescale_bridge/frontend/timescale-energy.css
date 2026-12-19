@@ -80,86 +80,41 @@ footer {
   border-radius: var(--ha-card-border-radius, var(--ha-border-radius-lg, 12px));
   box-shadow: var(--ha-view-footer-box-shadow, var(--ha-box-shadow-l, 0 4px 12px #0003));
 }
+[hidden] { display: none !important; }
 .controls .date-picker {
-  display: flex;
-  justify-content: flex-start;
-  border-radius: 6px;
-  position: relative;
   flex: 1;
   min-width: 0;
-  height: 44px;
-  gap: var(--ha-space-3, 12px);
-  flex-wrap: nowrap;
-  color: inherit;
+  --ha-button-height: 44px;
+  --ha-button-border-radius: var(--ha-border-radius-md, 8px);
 }
+.date-picker::part(base) { width: 100%; justify-content: start; padding-inline: 4px; }
+.date-picker::part(label) { min-width: 0; }
 .date-title {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--ha-font-size-xl, 20px);
   font-weight: var(--ha-font-weight-medium, 500);
 }
-.controls button, .more summary {
-  display: grid;
-  place-items: center;
-  background: transparent;
-  border: 0;
-  color: inherit;
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  border-radius: 50%;
-  cursor: pointer;
-}
-.controls button:hover, .more summary:hover { background: var(--secondary-background-color); }
 .controls .now {
-  border-radius: var(--ha-border-radius-pill, 999px);
-  background: var(--secondary-background-color);
-  width: auto;
-  padding-inline: 14px;
-  min-height: 0;
-  height: 32px;
-  margin-inline: 6px;
+  margin-inline: var(--ha-space-2, 8px);
+  --ha-button-theme-color: currentColor;
 }
-.more { position: relative; }
-.more summary { list-style: none; }
-.more summary::-webkit-details-marker { display: none; }
-.more fieldset {
-  position: absolute;
-  inset-inline-end: 0;
-  bottom: calc(100% + 8px);
-  margin: 0;
-  padding: 8px;
-  min-width: 144px;
-  border: 1px solid var(--divider-color);
-  border-radius: var(--ha-border-radius-lg, 12px);
-  background: var(--card-background-color, white);
-  box-shadow: var(--ha-box-shadow-l, 0 4px 12px #0003);
-}
-.more legend { position: absolute; clip-path: inset(50%); }
-.more label, .controls .menu-now {
-  display: flex;
-  align-items: center;
-  min-height: 44px;
-  padding-inline: 8px;
-  width: 100%;
-  cursor: pointer;
-  color: inherit;
-}
-.more input { min-height: 0; accent-color: var(--primary-color); }
-.controls .menu-now { display: none; }
+.controls ha-icon-button, .controls .now, .controls .more { flex: none; }
 @container (max-width: 400px) {
-  .controls .now { display: none; }
-  .controls .menu-now { display: flex; }
   .date-title { font-size: var(--ha-font-size-m, 16px); }
 }
+.card-head ha-select { width: 144px; }
 .card {
   min-width: 0;
-  background: var(--ha-card-background, var(--card-background-color, white));
-  border: 1px solid var(--ha-card-border-color, var(--divider-color, #ddd));
-  border-radius: var(--ha-card-border-radius, 12px);
   padding: clamp(14px, 2.6vw, 28px);
-  box-shadow: var(--ha-card-box-shadow, none);
+}
+.configure ha-icon-button { display: none; }
+@media (max-width: 520px) {
+  .configure ha-button { display: none; }
+  .configure ha-icon-button { display: inline-flex; }
+  header { padding-inline: 8px; gap: 4px; }
 }
 .card-head {
   justify-content: space-between;
@@ -173,8 +128,7 @@ footer {
 }
 p,
 .dates,
-small,
-label {
+small {
   color: var(--secondary-text-color, #616161);
   font-size: 0.85rem;
 }
@@ -187,29 +141,6 @@ p {
 }
 .dates {
   margin-bottom: 0.55rem;
-}
-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-input,
-button,
-select {
-  font: inherit;
-  color: var(--primary-text-color, #212121);
-  background: var(--card-background-color, white);
-  padding: 7px 8px;
-  border: 1px solid var(--divider-color, #ccc);
-  border-radius: 8px;
-  min-height: 36px;
-}
-button,
-select {
-  cursor: pointer;
-}
-button:disabled {
-  opacity: 0.4;
 }
 :focus-visible {
   outline: 2px solid var(--primary-color, #0277bd);
@@ -285,8 +216,6 @@ svg text {
 }
 .reading-detail .card-head { flex-wrap: nowrap; }
 .reading-detail h2 { text-align: center; font-size: 1rem; }
-.reading-detail button { min-width: 44px; min-height: 44px; }
-.reading-detail .card-head button { font-size: 20px; }
 .reading-detail strong { display: block; font-size: 1.4rem; margin-top: 1rem; }
 .card .reading-detail ul { display: grid; margin-block: 1rem; }
 .reading-detail li {
@@ -296,10 +225,6 @@ svg text {
   gap: 4px;
 }
 .reading-detail li span:last-child { text-align: end; }
-.reading-detail .calendar-actions button:last-child {
-  background: var(--primary-color);
-  color: var(--text-primary-color, white);
-}
 table {
   width: 100%;
   border-collapse: collapse;
@@ -332,12 +257,6 @@ small {
   main {
     gap: 10px;
   }
-  label {
-    flex-wrap: wrap;
-  }
-  input {
-    max-width: 9.5rem;
-  }
   td,
   th {
     font-size: 0.86rem;
@@ -345,8 +264,8 @@ small {
   }
 }
 
-.reading-detail,
-.energy-calendar {
+.calendar-fallback {
+  z-index: 5;
   position: fixed;
   inset: 0;
   margin: auto;
@@ -361,9 +280,10 @@ small {
   padding: 14px;
   box-shadow: var(--ha-box-shadow-l, 0 4px 16px #0004);
 }
-.energy-calendar:not([open]) { display: none; }
-.reading-detail::backdrop, .energy-calendar::backdrop { background: rgb(0 0 0 / 35%); }
-.calendar-heading, .calendar-actions, .energy-calendar form {
+.energy-calendar { --ha-dialog-width-sm: 370px; }
+.energy-calendar ha-input, .calendar-fallback ha-input { flex: 1; min-width: 0; }
+.calendar-heading, .reading-detail .card-head { padding: 8px 12px; }
+.calendar-heading, .calendar-actions, .energy-calendar form, .calendar-fallback form {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -376,13 +296,16 @@ small {
   margin-block: 8px 12px;
 }
 .calendar-days span { color: var(--secondary-text-color); font-size: 0.8rem; }
-.energy-calendar button {
+.calendar-days button {
+  font: inherit; color: inherit; background: transparent; border: none; cursor: pointer;
   width: auto;
   min-width: 0;
   height: 40px;
   padding-inline: 6px;
   border-radius: 8px;
 }
+.calendar-days button:disabled { color: var(--disabled-text-color); cursor: default; }
+.calendar-days button:enabled:hover { box-shadow: inset 0 0 0 1px var(--primary-color); }
 .calendar-days [aria-pressed="true"] {
   background: var(--primary-color);
   color: var(--text-primary-color, white);
@@ -390,63 +313,24 @@ small {
 .calendar-days [aria-current="date"] { font-weight: bold; }
 .calendar-actions { margin-top: 8px; justify-content: flex-end; }
 
-.header-actions, .meter-heading, .meter-actions, .meter-section-head {
-  display: flex; align-items: center; gap: 8px;
+.header-actions, .meter-actions, .meter-section-head {
+  display: flex; align-items: center; gap: var(--ha-space-2, 8px);
 }
-.meter-editor {
-  color-scheme: inherit;
-  color: var(--primary-text-color);
-  background: var(--card-background-color, white);
-  border: 1px solid var(--divider-color);
-  border-radius: var(--ha-card-border-radius, 12px);
-  padding: 0; width: min(540px, calc(100% - 24px));
-  max-height: calc(100dvh - 32px); overflow: auto;
-}
-.meter-editor::backdrop { background: rgba(0,0,0,.52); }
-.meter-heading, .meter-section-head { justify-content: space-between; }
-.meter-heading {
-  padding: 12px 20px; border-bottom: 1px solid var(--divider-color);
-  background: var(--card-background-color); position: sticky; top: 0; z-index: 1;
-}
-.meter-heading button { font-size: 24px; }
-.meter-body { padding: 16px 20px 20px; }
-.meter-editor button, .meter-editor input, .meter-editor select {
-  min-height: 44px; font: inherit; color: inherit; border-radius: 8px;
-}
-.meter-editor button { cursor: pointer; background: transparent; border: 0; padding: 0 12px; }
-.meter-editor button:hover { background: var(--secondary-background-color); }
-.meter-editor .meter-primary { background: var(--primary-color); color: var(--text-primary-color, white); }
-.meter-editor .meter-danger, .meter-editor .meter-remove { color: var(--error-color); }
-.meter-section-head h3 { margin: 0; font-size: 1rem; }
-.meter-section-head button { flex-shrink: 0; }
+.meter-section-head { justify-content: space-between; }
+.meter-editor h3 { margin: 0; font-size: 1rem; }
+.meter-section-head ha-button { flex-shrink: 0; }
 .meter-list { list-style: none; padding: 0; margin: 12px 0 0; }
 .meter-list .meter-list { margin: 0 0 0 12px; padding-inline-start: 8px; border-inline-start: 1px solid var(--divider-color); }
+.meter-list .meter-list .meter-list .meter-list { margin-inline-start: 3px; padding-inline-start: 3px; }
 .meter-list li { margin: 4px 0; }
-.meter-editor .meter-row {
-  display: flex; align-items: center; gap: 12px; text-align: start; width: 100%;
-  min-height: 56px; border: 1px solid var(--divider-color); padding: 8px 12px;
-}
-.meter-row span:first-of-type { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.meter-row { width: 100%; --ha-button-border-radius: var(--ha-border-radius-md, 8px); }
+.meter-row::part(base) { width: 100%; height: auto; min-height: 56px; }
+.meter-row::part(label) { flex: 1; min-width: 0; text-align: start; white-space: normal; overflow-wrap: anywhere; }
 .meter-row strong, .meter-row small { display: block; }
 .meter-row small, .meter-row ha-icon { color: var(--secondary-text-color); }
-.meter-body form, .meter-body form label { display: grid; gap: 6px; }
-.meter-body form { gap: 14px; }
-.series-field { display: grid; gap: 6px; padding: 0; margin: 0; border: none; min-width: 0; }
-.series-field legend { margin-bottom: 6px; padding: 0; }
-.meter-body input { max-width: none; }
-.meter-body .meter-name { color: var(--primary-text-color); }
-.meter-body .meter-name.automatic,
-.meter-body .meter-name::placeholder {
-  color: var(--secondary-text-color, GrayText);
-  opacity: 1;
-}
-.meter-list .meter-list .meter-list .meter-list { margin-inline-start: 3px; padding-inline-start: 3px; }
-.meter-body input, .meter-body select {
-  width: 100%; min-width: 0; padding: 6px 10px;
-  background: var(--card-background-color); border: 1px solid var(--secondary-text-color);
-}
-.meter-actions { justify-content: flex-end; margin-top: 12px; }
-.meter-feedback:not(:empty) { padding: 12px 20px 0; }
-.meter-editor :focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
-
+.meter-body form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ha-space-3, 12px); }
+.meter-body .meter-name::part(wa-input) { color: var(--primary-text-color); }
+.meter-body .meter-name.automatic::part(wa-input) { color: var(--secondary-text-color); }
+.meter-actions { flex-wrap: wrap; justify-content: flex-end; margin-block: 12px; }
+.meter-feedback:not(:empty) { margin-bottom: 12px; }
 .meter-note { color: var(--secondary-text-color); font-size: .875rem; }

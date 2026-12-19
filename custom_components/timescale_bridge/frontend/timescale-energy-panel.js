@@ -1,3 +1,4 @@
+import { button, iconButton, select } from "./ha-controls.js";
 import { openMeterEditor } from "./meter-editor.js";
 import { createCalendar } from "./energy-calendar.js";
 
@@ -187,15 +188,6 @@ function element(tag, text, className) {
   return node;
 }
 
-function button(label, action, symbol = label) {
-  const node = element("button", symbol);
-  node.type = "button";
-  node.title = label;
-  node.setAttribute("aria-label", label);
-  node.addEventListener("click", action);
-  return node;
-}
-
 const intervals = [
   { size: 1, key: "half-hour", label: "Half hour" },
   { size: 2, key: "hour", label: "Hour" },
@@ -248,8 +240,10 @@ class TimescaleEnergyPanel extends HTMLElement {
       history.replaceState(history.state, "", url);
     }
     this.controls();
-    this.date.value = params.get("date") || "";
-    this.selectedDay = this.date.validity.rangeUnderflow ? null : this.date.value || null;
+    const parsed = element("input");
+    parsed.type = "date";
+    parsed.value = params.get("date") || "";
+    this.selectedDay = parsed.value >= this.date.min ? parsed.value : null;
     this.load();
   }
 
@@ -273,7 +267,7 @@ class TimescaleEnergyPanel extends HTMLElement {
   disconnectedCallback() {
     this.closeMeterEditor?.();
     this.view?.observer.disconnect();
-    this.dockEvents?.abort();
+    this.dockResize?.disconnect();
     this.generation++;
     this.stopMotion?.();
   }
@@ -291,6 +285,18 @@ class TimescaleEnergyPanel extends HTMLElement {
   set narrow(value) {
     this.toggleAttribute("narrow", Boolean(value));
     if (this.menu) this.menu.narrow = Boolean(value);
+  }
+
+  setPeriod(period) {
+    this.period = period;
+    this.bucket = bucketFor(period, this.buckets.get(period));
+    for (const item of this.periodItems) {
+      item.selected = item.value === period;
+      if (item.selected) item.setAttribute("aria-current", "true");
+      else item.removeAttribute("aria-current");
+    }
+    this.saveSelection();
+    this.load();
   }
 
   controls() {
@@ -313,19 +319,21 @@ class TimescaleEnergyPanel extends HTMLElement {
       this.saveSelection();
       this.load();
     };
-    const date = element("input");
+    const date = element("ha-input");
     this.date = date;
     date.type = "date";
-    date.setAttribute("aria-label", "Date");
+    date.label = "Date";
     date.min = "1970-01-02";
     date.max = this.siteToday;
     date.value = this.day;
-    const picker = element("button");
-    picker.type = "button";
+    const picker = button("");
+    picker.variant = "neutral";
     picker.className = "date-picker";
     this.picker = picker;
     this.dateTitle = element("span", undefined, "date-title");
-    picker.append(icon("calendar-month"), this.dateTitle);
+    const dateIcon = icon("calendar-month");
+    dateIcon.slot = "start";
+    picker.append(dateIcon, this.dateTitle);
     const calendar = createCalendar(picker, date, () => this.siteToday, (day) => {
       this.selectedDay = day;
       this.saveSelection();
@@ -336,72 +344,65 @@ class TimescaleEnergyPanel extends HTMLElement {
       this.saveSelection();
       this.load();
     };
-    const now = button("Now", goNow);
+    const now = button("Now", goNow, "filled");
+    now.size = "s";
     now.className = "now";
-    const prev = button("Previous period", () => changeDay(-1));
-    const next = button("Next period", () => changeDay(1));
-    prev.replaceChildren(icon("chevron-left"));
-    next.replaceChildren(icon("chevron-right"));
-    this.next = next;
-    this.prev = prev;
+    const rtl = document.documentElement.dir === "rtl";
+    this.prev = iconButton("Previous period", rtl ? "chevron-right" : "chevron-left", () => changeDay(-1));
+    this.next = iconButton("Next period", rtl ? "chevron-left" : "chevron-right", () => changeDay(1));
 
-    const more = element("details", undefined, "more");
-    const trigger = element("summary");
-    trigger.setAttribute("aria-label", "More period options");
-    trigger.title = "More period options";
-    trigger.append(icon("dots-vertical"));
-    const choices = element("fieldset");
-    choices.append(element("legend", "Period"));
-    const close = () => {
-      more.open = false;
-      trigger.focus();
+    const more = element("ha-dropdown", undefined, "more");
+    more.placement = "top-end";
+    const trigger = iconButton("More period options", "dots-vertical");
+    trigger.slot = "trigger";
+    more.append(trigger);
+    more.addEventListener("click", event => event.stopPropagation());
+    const option = (value, label, name) => {
+      const item = element("ha-dropdown-item", label);
+      const image = icon(name);
+      image.slot = "icon";
+      item.prepend(image);
+      item.value = value;
+      return item;
     };
-    for (const period of ["day", "week", "month"]) {
-      const label = element("label");
-      const input = element("input");
-      input.type = "radio";
-      input.name = "period";
-      input.value = period;
-      input.checked = period === this.period;
-      input.addEventListener("change", () => {
-        this.period = period;
-        this.bucket = bucketFor(period, this.buckets.get(period));
-        this.saveSelection();
-        this.load();
+    this.periodItems = ["day", "week", "month"].map(period => {
+      const item = option(period, period[0].toUpperCase() + period.slice(1),
+        period === "day" ? "calendar-today" : "calendar-" + period);
+      item.selected = period === this.period;
+      if (item.selected) item.setAttribute("aria-current", "true");
+      return item;
+    });
+    more.append(...this.periodItems);
+    const menuNow = option("now", "Now", "home-clock");
+    // Keyboard activation emits wa-select without a click on the item.
+    more.addEventListener("wa-select", event => {
+      const item = event.detail.item;
+      if (item === menuNow) goNow();
+      else if (this.periodItems.includes(item) && item.value !== this.period) this.setPeriod(item.value);
+    });
+    // Keep hidden actions out of the dropdown's keyboard navigation.
+    this.dockResize = new ResizeObserver(([entry]) => {
+      const narrow = entry.contentRect.width <= 400;
+      now.hidden = narrow;
+      if (narrow && !menuNow.isConnected) more.append(menuNow);
+      else if (!narrow) menuNow.remove();
+    });
+    this.dockResize.observe(controls);
+    controls.append(picker, now, this.prev, this.next, more, calendar);
+    const configure = () => {
+      this.closeMeterEditor = openMeterEditor(this, () => {
+        // The viewport can change while the editor is open.
+        const active = [...this.configureMeters.children].find(node => node.getClientRects().length);
+        active?.focus();
       });
-      label.append(input, period[0].toUpperCase() + period.slice(1));
-      choices.append(label);
-    }
-    const menuNow = button("Now", () => {
-      goNow();
-      close();
-    });
-    menuNow.className = "menu-now";
-    choices.append(menuNow);
-    choices.addEventListener("click", (event) => {
-      if (event.target instanceof HTMLInputElement) close();
-    });
-    more.append(trigger, choices);
-    more.addEventListener("keydown", (event) => {
-      if (more.open && event.key === "Escape") {
-        event.preventDefault();
-        close();
-      }
-    });
-    more.addEventListener("focusout", (event) => {
-      if (!more.contains(event.relatedTarget)) more.open = false;
-    });
-    this.dockEvents = new AbortController();
-    document.addEventListener("pointerdown", (event) => {
-      if (!event.composedPath().includes(more)) more.open = false;
-    }, { capture: true, signal: this.dockEvents.signal });
-    controls.append(picker, now, prev, next, more, calendar);
-    this.configureMeters = button("Configure meters", () => {
-      this.closeMeterEditor = openMeterEditor(this, this.configureMeters);
-    });
+    };
+    this.configureMeters = element("div", undefined, "configure");
+    const configureText = button("Configure meters", configure);
+    configureText.size = "s";
+    this.configureMeters.append(configureText, iconButton("Configure meters", "cog", configure));
     this.configureMeters.hidden = !this.ha?.user?.is_admin;
     const actions = element("div", undefined, "header-actions");
-    actions.append(this.configureMeters, button("Refresh", () => this.load()));
+    actions.append(this.configureMeters, iconButton("Refresh", "refresh", () => this.load()));
     this.header.replaceChildren(title, actions);
     this.footer.replaceChildren(controls);
   }
@@ -411,7 +412,7 @@ class TimescaleEnergyPanel extends HTMLElement {
     this.view?.observer.disconnect();
     this.view = null;
     this.data = null;
-    const card = element("section", undefined, "card message");
+    const card = element("ha-card", undefined, "card message");
     card.setAttribute("role", "status");
     card.append(element("h2", title), element("p", detail));
     this.main.replaceChildren(card);
@@ -429,7 +430,7 @@ class TimescaleEnergyPanel extends HTMLElement {
     this.dateTitle.textContent = this.period === "week"
       ? formatter.formatRange(range.start, range.end - 1) : formatter.format(range.start);
     this.picker.dataset.day = this.day;
-    this.picker.setAttribute("aria-label", "Choose date, " + this.dateTitle.textContent);
+    this.picker.accessibleLabel = "Choose date, " + this.dateTitle.textContent;
     this.next.disabled = dateRange(this.day, this.period, 1).first > this.date.max;
     this.prev.disabled = dateRange(this.day, this.period, -1).first < this.date.min;
     const generation = ++this.generation;
@@ -447,7 +448,8 @@ class TimescaleEnergyPanel extends HTMLElement {
       return;
     }
     if (this.view) {
-      this.view.card.querySelector(".reading-detail")?.close();
+      const detail = this.view.card.querySelector(".reading-detail");
+      if (detail) detail.open = false;
       this.view.groupBy.disabled = true;
       this.view.svg.setAttribute("aria-busy", "true");
     } else {
@@ -481,7 +483,7 @@ class TimescaleEnergyPanel extends HTMLElement {
 
   renderData() {
     const { tree, range, closedEnd } = this.data;
-    const summary = element("section", undefined, "card");
+    const summary = element("ha-card", undefined, "card");
     const bounds = formatDay.formatRange(range.start, range.end - 1);
     summary.append(
       element("div", bounds + " · " + ZONE, "dates"),
@@ -490,7 +492,7 @@ class TimescaleEnergyPanel extends HTMLElement {
     const expected = (range.end - range.start) / HALF_HOUR;
     const amount = subtotal(tree.roots.map((m) => subtotal(m.values, expected)));
     summary.append(element("strong", displayEnergy(amount), "headline"));
-    const sources = element("section", undefined, "card");
+    const sources = element("ha-card", undefined, "card");
     sources.append(element("h2", "Meter breakdown"));
     const feedResidual = subtotal(tree.roots.map((m) => residual(m, expected)));
     sources.append(element("p", "Untracked at grid feeds: " + displayEnergy(feedResidual)));
@@ -530,22 +532,18 @@ class TimescaleEnergyPanel extends HTMLElement {
         element("p", "Downstream usage exceeds its parent in one or more intervals.", "warning"),
       );
     if (!this.view) {
-      const card = element("section", undefined, "card");
+      const card = element("ha-card", undefined, "card");
       const head = element("div", undefined, "card-head");
-      const group = element("label", "Group by");
-      const groupBy = element("select");
-      groupBy.setAttribute("aria-label", "Group by");
-      groupBy.addEventListener("change", () => {
-        this.bucket = bucketFor(this.period, groupBy.value);
+      const groupBy = select("Group by", value => {
+        this.bucket = bucketFor(this.period, value);
         this.buckets.set(this.period, this.bucket);
         this.saveSelection();
         this.renderData();
       });
-      group.append(groupBy);
       const caption = element("p", undefined, "chart-period");
       caption.setAttribute("role", "status");
       const legend = element("div");
-      head.append(element("h2", "Grid usage"), group);
+      head.append(element("h2", "Grid usage"), groupBy);
       const frame = element("div", undefined, "chart-frame");
       const axis = element("div", undefined, "chart-axis");
       axis.setAttribute("aria-hidden", "true");
@@ -559,7 +557,7 @@ class TimescaleEnergyPanel extends HTMLElement {
       observer.observe(plot);
       const openDay = day => {
         this.selectedDay = day;
-        this.footer.querySelector('input[value="day"]').click();
+        this.setPeriod("day");
         this.picker.focus({ preventScroll: true });
       };
       this.view = { card, caption, groupBy, legend, frame, axis, plot, observer, openDay };
@@ -572,12 +570,12 @@ class TimescaleEnergyPanel extends HTMLElement {
     view.summary = summary;
     view.sources = sources;
     if (view.period !== this.data.period) {
-      view.groupBy.replaceChildren(...allowedIntervals(this.data.period).map(
-        i => new Option(i.label, i.size),
-      ));
+      view.groupBy.options = allowedIntervals(this.data.period).map(
+        i => ({ label: i.label, value: String(i.size) }),
+      );
     }
     view.groupBy.disabled = false;
-    view.groupBy.value = this.bucket;
+    view.groupBy.value = String(this.bucket);
     view.caption.textContent = bounds;
     this.renderChart();
   }
@@ -787,21 +785,25 @@ function bindInspection(svg, groups, roots, size, range, view) {
       event.preventDefault();
     }
     focusSlot(index);
-    const dialog = element("dialog", undefined, "reading-detail");
-    dialog.setAttribute("aria-label", "Grid usage details");
+    const dialog = element("ha-dialog", undefined, "reading-detail");
+    dialog.accessibleLabel = "Grid usage details";
+    dialog.width = "small";
     const header = element("div", undefined, "card-head");
+    header.slot = "header";
     const title = element("h2");
-    const previous = button("Previous reading", () => show(index - 1), "‹");
-    const next = button("Next reading", () => show(index + 1), "›");
+    const previous = iconButton("Previous reading", "chevron-left", () => show(index - 1));
+    const next = iconButton("Next reading", "chevron-right", () => show(index + 1));
     header.append(previous, title, next);
     const amount = element("strong");
     const list = element("ul");
     const actions = element("div", undefined, "calendar-actions");
     const open = button("Open day", () => {
-      dialog.close();
+      dialog.open = false;
       view.openDay(isoDay(Date.parse(range.first) + Math.floor(index * size / 48) * DAY));
     });
-    actions.append(button("Close", () => dialog.close()), open);
+    open.appearance = "accent";
+    actions.slot = "footer";
+    actions.append(button("Close", () => { dialog.open = false; }), open);
     dialog.append(header, amount, list, actions);
     dialog.setAttribute("aria-live", "polite");
     function show(i) {
@@ -824,13 +826,13 @@ function bindInspection(svg, groups, roots, size, range, view) {
       if (event.key === "ArrowLeft") show(index - 1);
       if (event.key === "ArrowRight") show(index + 1);
     });
-    dialog.addEventListener("close", () => {
+    dialog.addEventListener("closed", () => {
       dialog.remove();
       if (svg.isConnected && !view.groupBy.disabled) focusSlot(index);
     }, { once: true });
     show(index);
     view.card.append(dialog);
-    dialog.showModal();
+    dialog.open = true;
   }
   svg.addEventListener("click", inspect);
   svg.addEventListener("keydown", inspect);

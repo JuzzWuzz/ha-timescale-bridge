@@ -1,8 +1,11 @@
+import { button, iconButton } from "./ha-controls.js";
+
 // The calendar uses date-only UTC arithmetic. Its caller supplies the site's local today.
 export function createCalendar(trigger, input, getToday, choose) {
-  const dialog = document.createElement("dialog");
+  const dialog = document.createElement("ha-dialog");
+  dialog.width = "small";
+  dialog.accessibleLabel = "Choose energy date";
   dialog.className = "energy-calendar";
-  dialog.setAttribute("aria-label", "Choose energy date");
   trigger.setAttribute("aria-haspopup", "dialog");
   trigger.setAttribute("aria-expanded", "false");
   const makeButton = (text, action, label = text) => {
@@ -15,19 +18,19 @@ export function createCalendar(trigger, input, getToday, choose) {
   };
   const iso = (day) => day.toISOString().slice(0, 10);
   const utc = (value) => new Date(value + "T00:00:00Z");
-  let modal = false;
+  let fallback;
   const restoreFocus = () => {
     input.value = trigger.dataset.day;
     trigger.setAttribute("aria-expanded", "false");
     trigger.focus();
   };
   const close = () => {
-    if (modal) dialog.close();
-    else {
-      trigger.parentElement.append(dialog);
-      dialog.removeAttribute("open");
+    if (fallback) {
+      dialog.append(header, grid, form, actions);
+      fallback.remove();
+      fallback = null;
       restoreFocus();
-    }
+    } else dialog.open = false;
   };
   const select = (value) => {
     choose(value);
@@ -44,10 +47,11 @@ export function createCalendar(trigger, input, getToday, choose) {
   };
   const header = document.createElement("div");
   header.className = "calendar-heading";
+  header.slot = "header";
   const title = document.createElement("strong");
   title.setAttribute("aria-live", "polite");
-  const prev = makeButton("‹", () => moveMonth(-1), "Previous month");
-  const next = makeButton("›", () => moveMonth(1), "Next month");
+  const prev = iconButton("Previous month", "chevron-left", () => moveMonth(-1));
+  const next = iconButton("Next month", "chevron-right", () => moveMonth(1));
   header.append(prev, title, next);
   const grid = document.createElement("div");
   grid.className = "calendar-days";
@@ -77,6 +81,7 @@ export function createCalendar(trigger, input, getToday, choose) {
       button.dataset.day = value;
       button.disabled = value < input.min || value > input.max;
       button.tabIndex = value === cursor ? 0 : -1;
+      button.autofocus = value === cursor;
       button.setAttribute("aria-pressed", String(value === selected));
       if (value === today) button.setAttribute("aria-current", "date");
       if (day.getUTCDate() === 1) button.style.gridColumnStart = startColumn;
@@ -98,48 +103,44 @@ export function createCalendar(trigger, input, getToday, choose) {
   });
 
   const form = document.createElement("form");
-  const label = document.createElement("label");
-  label.append("Date ", input);
   input.required = true;
-  const apply = document.createElement("button");
-  apply.textContent = "Apply";
-  form.append(label, apply);
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (input.reportValidity()) select(input.value);
+  const apply = () => {
+    if (input.reportValidity() && input.value >= input.min && input.value <= input.max)
+      select(input.value);
+  };
+  form.append(input, button("Apply", apply, "filled"));
+  form.addEventListener("submit", event => { event.preventDefault(); apply(); });
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); apply(); }
   });
   const actions = document.createElement("div");
   actions.className = "calendar-actions";
-  actions.append(makeButton("Today", () => select(null)), makeButton("Cancel", close));
+  actions.slot = "footer";
+  actions.append(button("Today", () => select(null)), button("Cancel", close));
   dialog.append(header, grid, form, actions);
   trigger.addEventListener("click", () => {
     selected = cursor = input.value;
     render();
-    try {
-      dialog.showModal();
-      modal = true;
-    } catch {
-      // An embedded browser without modal dialogs can still use the day
-      // buttons or enter a date directly and apply it.
-      modal = false;
-      trigger.getRootNode().append(dialog);
-      dialog.setAttribute("open", "");
-    }
     trigger.setAttribute("aria-expanded", "true");
-    grid.querySelector('[tabindex="0"]').focus();
-  });
-  dialog.addEventListener("close", restoreFocus);
-  dialog.addEventListener("keydown", (event) => {
-    if (!modal && event.key === "Escape") {
-      event.preventDefault();
-      close();
+    const focusDay = () => grid.querySelector('[tabindex="0"]')?.focus();
+    if (typeof HTMLDialogElement !== "undefined" && HTMLDialogElement.prototype.showModal) {
+      dialog.open = true;
+    } else {
+      fallback = document.createElement("div");
+      fallback.className = "calendar-fallback";
+      fallback.setAttribute("role", "dialog");
+      fallback.setAttribute("aria-label", "Choose energy date");
+      fallback.append(header, grid, form, actions);
+      fallback.addEventListener("keydown", event => {
+        if (event.key === "Escape") close();
+      });
+      trigger.getRootNode().append(fallback);
+      focusDay();
     }
   });
-  dialog.addEventListener("click", (event) => {
-    if (event.target !== dialog) return;
-    const box = dialog.getBoundingClientRect();
-    if (event.clientX < box.left || event.clientX > box.right ||
-        event.clientY < box.top || event.clientY > box.bottom) close();
+  dialog.addEventListener("closed", () => {
+    dialog.open = false;
+    restoreFocus();
   });
   return dialog;
 }

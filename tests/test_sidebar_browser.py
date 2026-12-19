@@ -34,9 +34,10 @@ async def sidebar(request, hass, hass_client, hass_access_token, database, sampl
         {"series_id": 5, "label": "Leaf", "parent_id": 4},
         {"series_id": 1, "label": "Grid A", "parent_id": None},
     ]
+    direct = getattr(request, "param", 0) == "direct"
     meters.extend(
         {"series_id": i, "label": f"Fixture load {i}", "parent_id": 1}
-        for i in range(10, 10 + getattr(request, "param", 0))
+        for i in range(10, 10 + (0 if direct else getattr(request, "param", 0)))
     )
     sample["catalog"] = [
         dict(id=m["series_id"], device=f"fixture_{i}", metric="energy", subtype="")
@@ -96,8 +97,11 @@ async def sidebar(request, hass, hass_client, hass_access_token, database, sampl
             )
             received = []
             page.on("response", lambda response: received.append((response.url, response.status)))
-            await page.goto(origin + "/config", wait_until="domcontentloaded")
-            await page.locator('ha-sidebar a[href="/timescale-energy"]').click(timeout=12000)
+            if direct:
+                await page.goto(origin + "/timescale-energy", wait_until="domcontentloaded")
+            else:
+                await page.goto(origin + "/config", wait_until="domcontentloaded")
+                await page.locator('ha-sidebar a[href="/timescale-energy"]').click(timeout=12000)
             await playwright.expect(page).to_have_url(origin + "/timescale-energy")
             yield page, origin, entry, received
             await page.evaluate(
@@ -109,29 +113,43 @@ async def sidebar(request, hass, hass_client, hass_access_token, database, sampl
 
 async def choose_date(nav, value):
     await nav.get_by_role("button", name=re.compile("^Choose date")).click()
-    dialog = nav.get_by_role("dialog", name="Choose energy date")
-    await dialog.get_by_label("Date", exact=True).fill(value)
+    dialog = nav.locator(".energy-calendar")
+    await dialog.locator("input[type=date]").fill(value)
     await dialog.get_by_role("button", name="Apply").click()
+    await playwright.expect(nav.get_by_role("dialog")).not_to_be_visible()
+
+
+async def pick_option(control, value):
+    """Select via the actual HA picker trigger and its slotted dropdown rows."""
+    await control.get_by_role("button").first.click()
+    item = control.locator("ha-dropdown-item").nth(
+        await control.evaluate("(el, value) => el.options.findIndex(o => o.value === value)", value)
+    )
+    assert await item.evaluate("el => el.value") == value
+    await item.click()
+    await playwright.expect(control).to_have_js_property("value", value)
+    await playwright.expect(control.get_by_role("menu")).not_to_be_visible()
 
 
 async def choose_period(nav, period):
-    await nav.get_by_label("More period options").click()
-    await nav.get_by_role("radio", name=period.title(), exact=True).click()
+    await nav.get_by_role("button", name="More period options").click()
+    await nav.get_by_role("menuitem", name=period.title(), exact=True).click()
+    await playwright.expect(nav.get_by_role("menu")).not_to_be_visible()
 
 
 async def test_partial_coverage_in_sidebar(sidebar):
     page, _, _, _ = sidebar
     panel = page.locator("timescale-energy-panel")
     nav = panel.get_by_role("navigation", name="Energy period navigation")
-    date = nav.get_by_label("Date", exact=True)
+    date = nav.locator("input[type=date]")
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-12-01T12:00:00+00:00"))
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(date).to_have_value("2026-12-01")
     await choose_date(nav, "2026-11-18")
-    await panel.get_by_label("Group by").select_option("2")
-    await playwright.expect(panel.locator("svg rect")).to_have_count(32)
+    await pick_option(panel.locator(".card-head ha-select"), "2")
+    await playwright.expect(panel.locator(".chart-plot svg rect")).to_have_count(32)
     await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
-    groups = panel.locator("svg > g")
+    groups = panel.locator(".chart-plot svg > g")
     await playwright.expect(groups.nth(8)).to_have_attribute("aria-label", re.compile("No data$"))
     assert await groups.nth(8).locator("rect, text").count() == 0
     assert await groups.nth(16).locator("rect").count() == 2
@@ -157,7 +175,7 @@ async def test_partial_coverage_in_sidebar(sidebar):
     await playwright.expect(panel.locator(".headline")).to_have_text("0 kWh")
     await choose_date(nav, "2026-11-20")
     await playwright.expect(panel.locator(".headline")).to_have_text("No data")
-    assert await panel.locator("svg rect").count() == 0
+    assert await panel.locator(".chart-plot svg rect").count() == 0
     await choose_date(nav, "2026-11-21")
     await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
     await playwright.expect(groups.nth(12)).to_have_attribute(
@@ -176,20 +194,20 @@ async def test_electricity_sidebar(sidebar, hass, database):
     page, origin, entry, received = sidebar
     panel = page.locator("timescale-energy-panel")
     nav = panel.get_by_role("navigation", name="Energy period navigation")
-    date = nav.get_by_label("Date", exact=True)
+    date = nav.locator("input[type=date]")
     await playwright.expect(date).to_have_value("2026-11-18")
     await playwright.expect(nav.get_by_role("button", name="Next period")).to_be_disabled()
     await playwright.expect(panel.locator(".headline")).to_have_text("No data")
-    await playwright.expect(panel.locator("svg > g").first).to_have_attribute(
+    await playwright.expect(panel.locator(".chart-plot svg > g").first).to_have_attribute(
         "aria-label", re.compile("Open interval$")
     )
     assert "0 kWh" not in await panel.locator(".headline").inner_text()
-    assert await panel.locator("svg rect").count() == 0
+    assert await panel.locator(".chart-plot svg rect").count() == 0
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-17T22:35:00+00:00"))
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(panel.locator(".headline")).to_contain_text("0.15 kWh")
-    await panel.get_by_label("Group by").select_option("1")
-    assert await panel.locator("svg rect").count() == 2
+    await pick_option(panel.locator(".card-head ha-select"), "1")
+    assert await panel.locator(".chart-plot svg rect").count() == 2
 
     await choose_date(nav, "2026-11-16")
     await panel.get_by_role("button", name="Refresh").click()
@@ -205,8 +223,8 @@ async def test_electricity_sidebar(sidebar, hass, database):
         )
         for url, status in received
     )
-    await playwright.expect(panel.get_by_label("Group by")).to_have_value("1")
-    assert await panel.locator("svg rect").count() == 96
+    await playwright.expect(panel.locator(".card-head ha-select")).to_have_js_property("value", "1")
+    assert await panel.locator(".chart-plot svg rect").count() == 96
     await playwright.expect(panel.get_by_text("Untracked at grid feeds: 4.32 kWh")).to_be_visible()
     await playwright.expect(
         panel.get_by_role("row", name="Branch Under Grid A 2.88 kWh 2.16 kWh")
@@ -214,15 +232,17 @@ async def test_electricity_sidebar(sidebar, hass, database):
     await choose_date(nav, "2026-04-01")
     await choose_period(nav, "month")
     await playwright.expect(panel.locator(".headline")).to_have_text("216 kWh")
-    assert await panel.locator("svg rect").count() == 60
+    assert await panel.locator(".chart-plot svg rect").count() == 60
     await panel.get_by_role("button", name="Previous period").click()
-    await playwright.expect(panel.get_by_label("Date", exact=True)).to_have_value("2026-03-01")
+    await playwright.expect(panel.locator("input[type=date]")).to_have_value("2026-03-01")
     await playwright.expect(panel.locator(".headline")).to_have_text("223.2 kWh")
     await playwright.expect(nav.get_by_role("button", name="Previous period")).to_be_focused()
     await page.reload(wait_until="domcontentloaded")
     await playwright.expect(date).to_have_value("2026-03-01")
-    await nav.get_by_label("More period options").click()
-    await playwright.expect(nav.get_by_role("radio", name="Month")).to_be_checked()
+    await nav.get_by_role("button", name="More period options").click()
+    await playwright.expect(nav.get_by_role("menuitem", name="Month")).to_have_attribute(
+        "aria-current", "true"
+    )
     await page.keyboard.press("Escape")
     await choose_period(nav, "day")
     await playwright.expect(panel.locator(".headline")).to_have_text("7.2 kWh")
@@ -305,8 +325,10 @@ async def test_date_dock_stays_in_view(sidebar):
     await dock.get_by_role("button", name=re.compile("^Choose date")).click()
     await playwright.expect(dock.get_by_role("dialog")).to_be_visible()
     await page.keyboard.press("Escape")
-    await dock.get_by_label("More period options").click()
-    await playwright.expect(dock.get_by_role("radio", name="Day")).to_be_checked()
+    await dock.get_by_role("button", name="More period options").click()
+    await playwright.expect(dock.get_by_role("menuitem", name="Day")).to_have_attribute(
+        "aria-current", "true"
+    )
     await page.keyboard.press("Escape")
     initial = await check_position(1280, 881)
     sidebar_toggle = page.locator("ha-sidebar .menu ha-icon-button").first
@@ -330,53 +352,53 @@ async def test_date_dock_stays_in_view(sidebar):
     await check_position(390, 700, safe_bottom=34)
     await check_position(320, 700)
     await choose_date(dock, "2026-11-16")
-    await dock.get_by_label("More period options").click()
-    await dock.get_by_role("button", name="Now").click()
-    await playwright.expect(dock.get_by_label("Date", exact=True)).to_have_value("2026-11-18")
+    await dock.get_by_role("button", name="More period options").click()
+    await dock.get_by_role("menuitem", name="Now").click()
+    await playwright.expect(dock.locator("input[type=date]")).to_have_value("2026-11-18")
 
 
 async def test_calendar_interactions(sidebar):
     page, _, _, _ = sidebar
     panel = page.locator("timescale-energy-panel")
     picker = panel.get_by_role("button", name=re.compile("^Choose date"))
-    calendar = panel.get_by_role("dialog", name="Choose energy date")
+    date_host = panel.locator(".date-picker")
+    calendar = panel.locator("ha-dialog.energy-calendar")
     await picker.focus()
     await page.keyboard.press("Enter")
-    await playwright.expect(calendar).to_be_visible()
+    await playwright.expect(calendar.get_by_role("dialog")).to_be_visible()
     await playwright.expect(
         calendar.get_by_role("button", name=re.compile("November 18,"))
     ).to_be_focused()
     await page.keyboard.press("ArrowLeft")
     await page.keyboard.press("Enter")
     await playwright.expect(picker).to_be_focused()
-    await playwright.expect(picker).to_have_attribute("data-day", "2026-11-17")
+    await playwright.expect(date_host).to_have_attribute("data-day", "2026-11-17")
     await picker.click()
     await calendar.get_by_role("button", name="Previous month").click()
     await calendar.get_by_role("button", name=re.compile("October 5,")).click()
     await playwright.expect(page).to_have_url(re.compile(r"date=2026-10-05"))
     await picker.click()
-    await calendar.get_by_label("Date", exact=True).fill("2026-11-11")
+    await calendar.locator("input[type=date]").fill("2026-11-11")
     await page.keyboard.press("Escape")
     await playwright.expect(picker).to_be_focused()
-    await playwright.expect(picker).to_have_attribute("data-day", "2026-10-05")
+    await playwright.expect(date_host).to_have_attribute("data-day", "2026-10-05")
     await picker.click()
     await page.mouse.click(3, 3)
-    await playwright.expect(calendar).not_to_be_visible()
+    await playwright.expect(calendar.get_by_role("dialog")).not_to_be_visible()
     await playwright.expect(picker).to_be_focused()
     await page.set_viewport_size({"width": 320, "height": 700})
     await picker.tap()
     await calendar.get_by_role("button", name="Today").tap()
-    await playwright.expect(picker).to_have_attribute("data-day", "2026-11-18")
+    await playwright.expect(date_host).to_have_attribute("data-day", "2026-11-18")
     await playwright.expect(page).to_have_url(re.compile(r"/timescale-energy$"))
-    # An embedded engine that declines showModal still has an actionable date field.
-    await panel.locator("dialog").evaluate(
-        "dialog => { dialog.showModal = () => { throw new Error('Unavailable'); }; }"
-    )
+    # Engines lacking modal dialog support still offer direct date entry.
+    await page.evaluate("HTMLDialogElement.prototype.showModal = undefined")
+    calendar = panel.locator(".calendar-fallback")
     await picker.tap()
     await playwright.expect(calendar).to_be_in_viewport(ratio=1)
-    await calendar.get_by_label("Date", exact=True).fill("2026-11-12")
+    await calendar.locator("input[type=date]").fill("2026-11-12")
     await calendar.get_by_role("button", name="Apply").tap()
-    await playwright.expect(picker).to_have_attribute("data-day", "2026-11-12")
+    await playwright.expect(date_host).to_have_attribute("data-day", "2026-11-12")
     await playwright.expect(picker).to_be_focused()
 
 
@@ -425,7 +447,9 @@ async def test_day_transition_with_delayed_readings(sidebar, database, hass):
     await playwright.expect(svg).to_have_attribute("aria-busy", "true")
     await playwright.expect(bar).to_have_attribute("height", "80")
     await playwright.expect(panel.locator(".headline")).to_have_text("7.2 kWh")
-    await playwright.expect(panel.get_by_label("Group by")).to_be_disabled()
+    await playwright.expect(panel.locator(".card-head ha-select")).to_have_js_property(
+        "disabled", True
+    )
     release.set()
     await playwright.expect(svg).to_have_attribute("data-ceiling", "600")
     await playwright.expect(bar).to_have_attribute("height", "16")
@@ -477,25 +501,26 @@ async def test_configure_meter_hierarchy(sidebar, sample):
     )
     opener = panel.get_by_role("button", name="Configure meters")
     await choose_date(panel.get_by_role("navigation"), "2026-11-16")
-    await panel.get_by_label("Group by").select_option("1")
+    await pick_option(panel.locator(".card-head ha-select"), "1")
     await opener.focus()
     await page.keyboard.press("Enter")
-    editor = panel.get_by_role("dialog")
+    editor = panel.locator("ha-dialog.meter-editor")
     await playwright.expect(editor.get_by_role("button", name="Edit Leaf")).to_be_visible()
     assert await editor.locator(".meter-list .meter-list .meter-list").count() == 1
     shots = os.getenv("ENERGY_EDITOR_SCREENSHOTS")
-    light_background = await editor.evaluate("el => getComputedStyle(el).backgroundColor")
+    light_background = await editor.evaluate(
+        "el => getComputedStyle(el).getPropertyValue('--card-background-color')"
+    )
     if shots:
-        await page.screenshot(path=shots + "/desktop.png")
+        await page.screenshot(path=shots + "/desktop.png", animations="disabled")
     await editor.get_by_role("button", name="Add meter").click()
     await editor.get_by_role("searchbox").fill("STUDIO")
-    series = editor.get_by_label("Energy series", exact=True)
-    assert await series.locator("option").all_text_contents() == [
-        "Choose an energy series",
+    series = editor.locator("ha-select").first
+    assert await series.evaluate("el => el.options.map(o => o.label)") == [
         "Studio Meter",
     ]
-    await series.select_option("81")
-    await editor.get_by_label("Upstream meter").select_option("4")
+    await pick_option(series, "81")
+    await pick_option(editor.locator("ha-select").last, "4")
     await editor.get_by_role("button", name="Save meter").click()
     await playwright.expect(editor.get_by_role("button", name="Edit Studio Meter")).to_be_visible()
     assert entry.options["meters"][-1] == {
@@ -508,21 +533,28 @@ async def test_configure_meter_hierarchy(sidebar, sample):
     await page.set_viewport_size({"width": 375, "height": 760})
     await page.emulate_media(color_scheme="dark")
     await editor.get_by_role("button", name="Edit Branch", exact=True).tap()
-    parent = editor.get_by_label("Upstream meter")
+    parent = editor.locator("ha-select").last
     await playwright.expect(parent).to_be_visible()
-    assert await parent.locator("option").evaluate_all("opts => opts.map(o => o.value)") == [
+    assert await parent.evaluate("el => el.options.map(o => o.value)") == [
         "grid",
         "1",
         "2",
     ]
-    assert await editor.evaluate("el => getComputedStyle(el).backgroundColor") != light_background
+    assert (
+        await editor.evaluate(
+            "el => getComputedStyle(el).getPropertyValue('--card-background-color')"
+        )
+        != light_background
+    )
     if shots:
-        await page.screenshot(path=shots + "/mobile.png")
+        await page.screenshot(path=shots + "/mobile.png", animations="disabled")
     assert await editor.evaluate("d => d.scrollWidth <= d.clientWidth")
-    await playwright.expect(editor.get_by_label("Display name")).to_have_value("Branch")
-    await editor.get_by_label("Display name").fill("Supply")
-    await series.select_option("82")
-    await parent.select_option("2")
+    await playwright.expect(editor.get_by_role("textbox", name="Display name")).to_have_value(
+        "Branch"
+    )
+    await editor.get_by_role("textbox", name="Display name").fill("Supply")
+    await pick_option(series, "82")
+    await pick_option(parent, "2")
     await editor.get_by_role("button", name="Save meter").tap()
     branch = editor.get_by_role("button", name="Edit Supply")
     await playwright.expect(branch).to_be_visible()
@@ -548,7 +580,7 @@ async def test_configure_meter_hierarchy(sidebar, sample):
     await playwright.expect(
         panel.get_by_role("rowheader", name="Supply Under Grid B", exact=True)
     ).to_contain_text("Under Grid B")
-    await playwright.expect(panel.get_by_label("Group by")).to_have_value("1")
+    await playwright.expect(panel.locator(".card-head ha-select")).to_have_js_property("value", "1")
     await playwright.expect(panel.locator(".date-picker")).to_have_attribute(
         "data-day", "2026-11-16"
     )
@@ -558,9 +590,9 @@ async def test_sidebar_promotion_and_stale_edit(sidebar, hass):
     page, _, entry, _ = sidebar
     panel = page.locator("timescale-energy-panel")
     await panel.get_by_role("button", name="Configure meters").click()
-    editor = panel.get_by_role("dialog")
+    editor = panel.locator("ha-dialog.meter-editor")
     await editor.get_by_role("button", name="Edit Branch").click()
-    await editor.get_by_label("Upstream meter").select_option("grid")
+    await pick_option(editor.locator("ha-select").last, "grid")
     await editor.get_by_role("button", name="Save meter").click()
     await playwright.expect(
         editor.get_by_role("heading", name="Count as an independent grid feed?")
@@ -568,7 +600,7 @@ async def test_sidebar_promotion_and_stale_edit(sidebar, hass):
     assert entry.options["meters"][1]["parent_id"] == 1
     await editor.get_by_role("button", name="Back to meters").click()
     await editor.get_by_role("button", name="Edit Branch").click()
-    await editor.get_by_label("Upstream meter").select_option("grid")
+    await pick_option(editor.locator("ha-select").last, "grid")
     await editor.get_by_role("button", name="Save meter").click()
     # A Settings flow changes that branch while the sidebar confirmation is open.
     options = hass.config_entries.options
@@ -583,7 +615,7 @@ async def test_sidebar_promotion_and_stale_edit(sidebar, hass):
     assert entry.options["meters"][1]["parent_id"] == 1
     await editor.get_by_role("button", name="Back to meters").click()
     await editor.get_by_role("button", name="Edit Updated branch").click()
-    await editor.get_by_label("Upstream meter").select_option("grid")
+    await pick_option(editor.locator("ha-select").last, "grid")
     await editor.get_by_role("button", name="Save meter").click()
     await editor.get_by_role("button", name="Make independent grid feed").click()
     await playwright.expect(editor.get_by_role("status")).to_have_text("Meter configuration saved.")
@@ -596,7 +628,7 @@ async def test_sidebar_promotion_and_stale_edit(sidebar, hass):
         editor.get_by_text("Add an independent grid feed first.", exact=False)
     ).to_be_visible()
     await editor.get_by_role("button", name="Add meter").click()
-    await playwright.expect(editor.get_by_label("Upstream meter")).to_have_value("grid")
+    await playwright.expect(editor.locator("ha-select").last).to_have_js_property("value", "grid")
 
 
 async def test_read_only_user_can_view_but_cannot_open_editor(sidebar, hass_read_only_access_token):
@@ -633,26 +665,28 @@ async def test_read_only_user_can_view_but_cannot_open_editor(sidebar, hass_read
 async def test_day_grouping_and_coverage_layout(sidebar):
     page, origin, _, _ = sidebar
     panel = page.locator("timescale-energy-panel")
-    group = panel.get_by_label("Group by")
+    group = panel.locator(".card-head ha-select")
     nav = panel.get_by_role("navigation")
     # Re-establish the test clock after direct URL navigation.
     await page.goto(origin + "/timescale-energy?date=2026-11-18&period=day&group=day")
-    await playwright.expect(group).to_have_value("2")
+    await playwright.expect(group).to_have_js_property("value", "2")
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-12-19T12:00:00+00:00"))
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
     assert "group=day" not in page.url
-    assert await group.locator("option").all_text_contents() == ["Half hour", "Hour"]
+    assert await group.evaluate("el => el.options.map(o => o.label)") == ["Half hour", "Hour"]
     await playwright.expect(
         panel.get_by_role("row", name=re.compile(r"Grid A Grid feed 3.2 kWh · Partial"))
     ).to_be_visible()
-    await playwright.expect(panel.locator("svg > g").nth(8)).to_have_attribute(
+    await playwright.expect(panel.locator(".chart-plot svg > g").nth(8)).to_have_attribute(
         "aria-label", re.compile("No data$")
     )
-    await playwright.expect(panel.locator("svg > g").nth(8).locator("rect")).to_have_count(0)
+    await playwright.expect(
+        panel.locator(".chart-plot svg > g").nth(8).locator("rect")
+    ).to_have_count(0)
 
-    summary = panel.locator("section:has(.headline)")
-    chart = panel.locator("section:has(.chart-period)")
+    summary = panel.locator("ha-card:has(.headline)")
+    chart = panel.locator("ha-card:has(.chart-period)")
     for section in [summary, chart]:
         await playwright.expect(section.locator("p:not(.chart-period)")).to_have_count(0)
     before = await chart.bounding_box()
@@ -661,24 +695,28 @@ async def test_day_grouping_and_coverage_layout(sidebar):
     await playwright.expect(panel.locator(".chart-period")).to_have_text("Dec 18, 2026")
     await playwright.expect(panel.locator(".headline")).to_have_text("7.2 kWh")
     await playwright.expect(panel.get_by_text("Partial", exact=False)).to_have_count(0)
-    await playwright.expect(panel.locator("svg rect")).to_have_count(48)
+    await playwright.expect(panel.locator(".chart-plot svg rect")).to_have_count(48)
     after = await chart.bounding_box()
     assert (before["y"], before["height"]) == (after["y"], after["height"])
 
     for period in ["week", "month"]:
         await choose_period(nav, period)
-        await playwright.expect(group).to_have_value("48")
-        assert await group.locator("option").all_text_contents() == ["Half hour", "Hour", "Day"]
+        await playwright.expect(group).to_have_js_property("value", "48")
+        assert await group.evaluate("el => el.options.map(o => o.label)") == [
+            "Half hour",
+            "Hour",
+            "Day",
+        ]
     await choose_period(nav, "day")
-    await playwright.expect(group).to_have_value("2")
-    assert await group.locator("option").all_text_contents() == ["Half hour", "Hour"]
-    await group.select_option("1")
+    await playwright.expect(group).to_have_js_property("value", "2")
+    assert await group.evaluate("el => el.options.map(o => o.label)") == ["Half hour", "Hour"]
+    await pick_option(group, "1")
     await page.reload()
-    await playwright.expect(group).to_have_value("1")
+    await playwright.expect(group).to_have_js_property("value", "1")
     await choose_period(nav, "week")
-    await playwright.expect(group).to_have_value("48")
+    await playwright.expect(group).to_have_js_property("value", "48")
     await choose_period(nav, "day")
-    await playwright.expect(group).to_have_value("1")
+    await playwright.expect(group).to_have_js_property("value", "1")
 
 
 async def test_meter_name_defaults_and_overrides(sidebar, sample):
@@ -693,15 +731,14 @@ async def test_meter_name_defaults_and_overrides(sidebar, sample):
     )
     panel = page.locator("timescale-energy-panel")
     await panel.get_by_role("button", name="Configure meters").click()
-    editor = panel.get_by_role("dialog")
+    editor = panel.locator("ha-dialog.meter-editor")
     await editor.get_by_role("button", name="Add meter").click()
-    label = editor.get_by_label("Display name")
-    series = editor.get_by_label("Energy series", exact=True)
+    label = editor.get_by_role("textbox", name="Display name")
+    series = editor.locator("ha-select").first
     search = editor.get_by_role("searchbox")
     save = editor.get_by_role("button", name="Save meter")
-    await playwright.expect(series.locator("option")).to_have_text(
+    await playwright.expect(series.locator("ha-dropdown-item .content")).to_have_text(
         [
-            "Choose an energy series",
             "Garden Path Lights",
             "Solar Pump · Channel A (#83)",
             "Solar Pump · Channel B (#84)",
@@ -709,38 +746,50 @@ async def test_meter_name_defaults_and_overrides(sidebar, sample):
         ]
     )
     await search.fill("garden_path")
-    await series.select_option("81")
+    await pick_option(series, "81")
     await playwright.expect(label).to_have_value("Garden Path Lights")
     await label.focus()
-    assert await label.evaluate(
-        "el => getComputedStyle(el).color === getComputedStyle(el, '::placeholder').color"
-    )
+
+    # Compare against the active theme on the actual inner text input.
+    async def check_name_color(token):
+        expected = await editor.evaluate(
+            """(el, token) => {
+          const sample = document.createElement("span");
+          sample.style.color = "var(--" + token + "-text-color)";
+          el.append(sample);
+          const color = getComputedStyle(sample).color;
+          sample.remove();
+          return color;
+        }""",
+            token,
+        )
+        await playwright.expect(label).to_have_css("color", expected)
+
+    await check_name_color("secondary")
     await search.fill("")
-    await series.select_option("82")
+    await pick_option(series, "82")
     await playwright.expect(label).to_have_value("Utility Room LED")
-    await editor.get_by_label("Upstream meter").select_option("1")
+    await pick_option(editor.locator("ha-select").last, "1")
     await save.click()
     await editor.get_by_role("button", name="Edit Utility Room LED").click()
     await playwright.expect(label).to_have_value("Utility Room LED")
     assert entry.options["meters"][-1]["auto_label"] is True
     await page.emulate_media(color_scheme="dark")
     await search.fill("#83")
-    await series.select_option("83")
+    await pick_option(series, "83")
     await playwright.expect(label).to_have_value("Solar Pump")
+    await check_name_color("secondary")
     await label.press("End")
     await label.press_sequentially(" A")
     await playwright.expect(label).to_have_value("Solar Pump A")
-    assert await label.evaluate(
-        """el => getComputedStyle(el).color !== getComputedStyle(el, '::placeholder').color
-          && getComputedStyle(el).color === getComputedStyle(el.closest('dialog')).color"""
-    )
+    await check_name_color("primary")
     await search.fill("")
-    await series.select_option("84")
+    await pick_option(series, "84")
     await playwright.expect(label).to_have_value("Solar Pump A")
     await save.click()
     await editor.get_by_role("button", name="Edit Solar Pump A").click()
     assert "auto_label" not in entry.options["meters"][-1]
-    await series.select_option("81")
+    await pick_option(series, "81")
     await playwright.expect(label).to_have_value("Solar Pump A")
     await label.fill("")
     await label.blur()
@@ -757,12 +806,12 @@ async def test_week_month_inspection_and_drilldown(sidebar, database):
     page, origin, _, _ = sidebar
     panel = page.locator("timescale-energy-panel")
     nav = panel.get_by_role("navigation")
-    group = panel.get_by_label("Group by")
-    detail = panel.get_by_role("dialog", name="Grid usage details")
+    group = panel.locator(".card-head ha-select")
+    detail = panel.locator("ha-dialog.reading-detail")
     bars = panel.locator('svg > g[role="button"]')
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-12-19T12:00:00+00:00"))
     await choose_date(nav, "2026-11-18")
-    await group.select_option("1")
+    await pick_option(group, "1")
     await choose_period(nav, "week")
     await playwright.expect(bars).to_have_count(7)
     assert await panel.locator(".slot-label").all_text_contents() == [
@@ -808,7 +857,7 @@ async def test_week_month_inspection_and_drilldown(sidebar, database):
     await bars.nth(17).tap()
     await playwright.expect(detail.locator("h2")).to_contain_text("Nov 18, 2026")
     await detail.get_by_role("button", name="Open day").tap()
-    await playwright.expect(group).to_have_value("1")
+    await playwright.expect(group).to_have_js_property("value", "1")
     await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
     await playwright.expect(page).to_have_url(
         origin + "/timescale-energy?date=2026-11-18&group=half-hour"
@@ -821,7 +870,7 @@ async def test_week_month_inspection_and_drilldown(sidebar, database):
     await playwright.expect(bars).to_have_count(30)
     database.lookup.reset_mock()
     for size, slots in (("2", 24), ("1", 48)):
-        await group.select_option(size)
+        await pick_option(group, size)
         await playwright.expect(bars).to_have_count(30 * slots)
         assert await panel.evaluate("p => p.scrollWidth <= p.clientWidth")
         assert await plot.evaluate("p => p.scrollWidth > p.clientWidth && p.scrollLeft > 0")
@@ -838,7 +887,7 @@ async def test_week_month_inspection_and_drilldown(sidebar, database):
     await detail.get_by_role("button", name="Close").click()
     database.lookup.assert_not_awaited()
     await panel.get_by_role("button", name="Refresh").click()
-    await playwright.expect(group).to_be_enabled()
+    await playwright.expect(group).to_have_js_property("disabled", False)
     assert database.lookup.await_count == 5
 
 
@@ -858,7 +907,7 @@ async def test_calendar_edges_for_week_and_month(sidebar):
     await playwright.expect(groups.nth(2)).to_have_attribute("role", "button")
     await playwright.expect(groups.nth(2)).to_have_attribute("aria-label", re.compile("Partial$"))
     await groups.nth(2).click()
-    detail = panel.get_by_role("dialog", name="Grid usage details")
+    detail = panel.locator("ha-dialog.reading-detail")
     await playwright.expect(detail.get_by_role("button", name="Next reading")).to_be_disabled()
     await page.keyboard.press("Escape")
     await choose_date(nav, "2024-03-01")
@@ -867,7 +916,7 @@ async def test_calendar_edges_for_week_and_month(sidebar):
     )
     await groups.nth(3).click()
     await detail.get_by_role("button", name="Open day").click()
-    await playwright.expect(nav.get_by_label("Date", exact=True)).to_have_value("2024-02-29")
+    await playwright.expect(nav.locator("input[type=date]")).to_have_value("2024-02-29")
     await choose_period(nav, "month")
     await playwright.expect(groups).to_have_count(29)
     await playwright.expect(panel.locator(".headline")).to_have_text("208.8 kWh")
@@ -885,7 +934,9 @@ async def test_month_batches_meter_groups_and_stops_at_closed_boundary(sidebar, 
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-18T12:35:00+02:00"))
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(panel.locator(".headline")).to_have_text("2.4 kWh · Partial")
-    await playwright.expect(panel.get_by_label("Group by")).to_be_enabled()
+    await playwright.expect(panel.locator(".card-head ha-select")).to_have_js_property(
+        "disabled", False
+    )
     database.lookup.reset_mock()
     database.points.reset_mock()
     await choose_period(nav, "month")
@@ -906,3 +957,86 @@ async def test_month_batches_meter_groups_and_stops_at_closed_boundary(sidebar, 
     await playwright.expect(panel.locator(".chart-plot svg > g").nth(18)).to_have_attribute(
         "aria-label", re.compile("Open interval$")
     )
+
+
+@pytest.mark.parametrize("sidebar", ["direct"], indirect=True)
+async def test_native_period_controls_on_fresh_load(sidebar):
+    page, _, _, received = sidebar
+    page.set_default_timeout(5000)
+    panel = page.locator("timescale-energy-panel")
+    nav = panel.get_by_role("navigation")
+    await playwright.expect(panel.locator(".headline")).to_have_text("No data")
+    assert not any(url.endswith("/energy") for url, _ in received)
+    tags = [
+        "ha-button",
+        "ha-icon-button",
+        "ha-dropdown",
+        "ha-dropdown-item",
+        "ha-select",
+        "ha-input",
+        "ha-dialog",
+        "ha-card",
+    ]
+    assert await panel.evaluate(
+        """(p, tags) => tags.every(tag => {
+        const el = p.shadowRoot.querySelector(tag);
+        return customElements.get(tag) && el instanceof customElements.get(tag) && el.shadowRoot;
+    })""",
+        tags,
+    )
+    trigger = nav.get_by_role("button", name="More period options")
+    menu = nav.get_by_role("menu")
+    week = nav.get_by_role("menuitem", name="Week")
+    # The menu can be visible before Web Awesome finishes moving keyboard focus.
+    dropdown = nav.locator(".more")
+    await dropdown.evaluate("""el => {
+        el.addEventListener("wa-after-show", () => el.dataset.shown = "true");
+        el.addEventListener("wa-after-hide", () => el.dataset.shown = "false");
+    }""")
+    await trigger.click()
+    await playwright.expect(dropdown).to_have_attribute("data-shown", "true")
+    await playwright.expect(week).to_be_visible()
+    if shots := os.getenv("ENERGY_MENU_SCREENSHOTS"):
+        await page.screenshot(path=shots + "/menu-light.png", animations="disabled")
+    await nav.get_by_text("Week", exact=True).click()
+    await playwright.expect(dropdown).to_have_attribute("data-shown", "false")
+    await playwright.expect(menu).not_to_be_visible()
+    await playwright.expect(panel.locator(".chart-plot svg > g")).to_have_count(7)
+    await trigger.focus()
+    await page.keyboard.press("Enter")
+    await playwright.expect(week).to_have_attribute("aria-current", "true")
+    await playwright.expect(dropdown).to_have_attribute("data-shown", "true")
+    await playwright.expect(menu).to_be_visible()
+    await page.keyboard.press("End")
+    await playwright.expect(nav.get_by_role("menuitem", name="Month")).to_be_focused()
+    await page.keyboard.press("ArrowUp")
+    await playwright.expect(week).to_be_focused()
+    await page.keyboard.press("ArrowDown")
+    await playwright.expect(nav.get_by_role("menuitem", name="Month")).to_be_focused()
+    await page.keyboard.press("Enter")
+    await playwright.expect(panel.locator(".chart-plot svg > g")).to_have_count(30)
+    await playwright.expect(dropdown).to_have_attribute("data-shown", "false")
+    await playwright.expect(menu).not_to_be_visible()
+    await playwright.expect(trigger).to_be_focused()
+    await trigger.click()
+    await playwright.expect(dropdown).to_have_attribute("data-shown", "true")
+    await playwright.expect(menu).to_be_visible()
+    await page.keyboard.press("Escape")
+    await playwright.expect(dropdown).to_have_attribute("data-shown", "false")
+    await playwright.expect(menu).not_to_be_visible()
+    await playwright.expect(trigger).to_be_focused()
+    await page.set_viewport_size({"width": 360, "height": 760})
+    await page.emulate_media(color_scheme="dark")
+    await trigger.tap()
+    day = nav.get_by_role("menuitem", name="Day")
+    await playwright.expect(day).to_be_in_viewport(ratio=1)
+    await playwright.expect(nav.get_by_role("menuitem", name="Now")).to_be_visible()
+    if shots:
+        await page.screenshot(path=shots + "/menu-dark-mobile.png", animations="disabled")
+    box = await day.bounding_box()
+    await day.tap(position={"x": box["width"] - 6, "y": box["height"] / 2})
+    await playwright.expect(panel.locator(".chart-plot svg > g")).to_have_count(24)
+    await nav.get_by_role("button", name="Previous period").tap()
+    await playwright.expect(nav.locator(".date-picker")).to_have_attribute("data-day", "2026-11-17")
+    await nav.get_by_role("button", name="Next period").tap()
+    await playwright.expect(nav.locator(".date-picker")).to_have_attribute("data-day", "2026-11-18")

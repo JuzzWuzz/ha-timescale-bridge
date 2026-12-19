@@ -22,6 +22,7 @@ def _asset_path():
         "timescale-energy-panel.js",
         "energy-calendar.js",
         "meter-editor.js",
+        "ha-controls.js",
         "timescale-energy.css",
     ):
         digest.update((_ROOT / "frontend" / name).read_bytes())
