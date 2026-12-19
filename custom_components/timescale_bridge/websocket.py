@@ -14,7 +14,13 @@ async def _handle(hass, connection, message):
     if message["type"] == "timescale_bridge/topology":
         entries = hass.config_entries.async_entries("timescale_bridge")
         nodes = entries[0].options.get("meters", []) if entries else []
-        connection.send_result(message["id"], {"api_version": 1, "meters": nodes})
+        connection.send_result(
+            message["id"],
+            {
+                "api_version": 1,
+                "meters": [{k: n[k] for k in ("series_id", "label", "parent_id")} for n in nodes],
+            },
+        )
         return
     bridge = hass.data.get("timescale_bridge")
     if bridge is None:

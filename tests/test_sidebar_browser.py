@@ -456,3 +456,163 @@ async def test_day_transition_with_delayed_readings(sidebar, database, hass):
     await playwright.expect(caption).to_have_text(re.compile("^Nov 16"))
     assert await svg.evaluate("svg => svg !== window.previousPlot")
     await playwright.expect(svg.locator("rect[data-feed='2']")).to_have_count(0)
+
+
+async def test_configure_meter_hierarchy(sidebar, sample):
+    page, _, entry, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    sample["catalog"].extend(
+        [
+            dict(id=81, device="Studio_meter", metric="energy", subtype="Import"),
+            dict(id=82, device="Workshop", metric="energy", subtype=""),
+            dict(id=83, device="Studio_temperature", metric="temperature", subtype=""),
+        ]
+    )
+    opener = panel.get_by_role("button", name="Configure meters")
+    await choose_date(panel.get_by_role("navigation"), "2026-11-16")
+    await panel.get_by_label("Group by").select_option("1")
+    await opener.focus()
+    await page.keyboard.press("Enter")
+    editor = panel.get_by_role("dialog")
+    await playwright.expect(editor.get_by_role("button", name="Edit Leaf")).to_be_visible()
+    assert await editor.locator(".meter-list .meter-list .meter-list").count() == 1
+    shots = os.getenv("ENERGY_EDITOR_SCREENSHOTS")
+    light_background = await editor.evaluate("el => getComputedStyle(el).backgroundColor")
+    if shots:
+        await page.screenshot(path=shots + "/desktop.png")
+    await editor.get_by_role("button", name="Add meter").click()
+    await editor.get_by_role("searchbox").fill("STUDIO")
+    series = editor.get_by_label("Energy series", exact=True)
+    assert await series.locator("option").all_text_contents() == [
+        "Choose an energy series",
+        "Studio meter · Import (#81)",
+    ]
+    await series.select_option("81")
+    await editor.get_by_label("Upstream meter").select_option("4")
+    await editor.get_by_role("button", name="Save meter").click()
+    await playwright.expect(editor.get_by_role("button", name="Edit Studio meter")).to_be_visible()
+    assert entry.options["meters"][-1] == {"label": "Studio meter", "series_id": 81, "parent_id": 4}
+
+    await page.set_viewport_size({"width": 375, "height": 760})
+    await page.emulate_media(color_scheme="dark")
+    await editor.get_by_role("button", name="Edit Branch", exact=True).tap()
+    parent = editor.get_by_label("Upstream meter")
+    await playwright.expect(parent).to_be_visible()
+    assert await parent.locator("option").evaluate_all("opts => opts.map(o => o.value)") == [
+        "grid",
+        "1",
+        "2",
+    ]
+    assert await editor.evaluate("el => getComputedStyle(el).backgroundColor") != light_background
+    if shots:
+        await page.screenshot(path=shots + "/mobile.png")
+    assert await editor.evaluate("d => d.scrollWidth <= d.clientWidth")
+    await playwright.expect(editor.get_by_label("Display name")).to_have_value("Branch")
+    await editor.get_by_label("Display name").fill("Supply")
+    await series.select_option("82")
+    await parent.select_option("2")
+    await editor.get_by_role("button", name="Save meter").tap()
+    branch = editor.get_by_role("button", name="Edit Supply")
+    await playwright.expect(branch).to_be_visible()
+    assert next(m for m in entry.options["meters"] if m["series_id"] == 82)["meter_id"] == 4
+    assert all(m["parent_id"] == 82 for m in entry.options["meters"] if m["series_id"] in (5, 81))
+    await branch.tap()
+    await editor.get_by_role("button", name="Remove meter").tap()
+    await playwright.expect(editor.get_by_role("status")).to_contain_text("Move each downstream")
+    await editor.get_by_role("button", name="Back to meters").tap()
+    await editor.get_by_role("button", name="Edit Leaf").tap()
+    await editor.get_by_role("button", name="Remove meter").tap()
+    await playwright.expect(
+        editor.get_by_text("Its Timescale readings", exact=False)
+    ).to_be_visible()
+    await editor.get_by_role("button", name="Back to meters").tap()
+    await editor.get_by_role("button", name="Edit Leaf").tap()
+    await editor.get_by_role("button", name="Remove meter").tap()
+    await editor.get_by_role("button", name="Confirm removal").tap()
+    await playwright.expect(editor.get_by_role("status")).to_have_text("Meter configuration saved.")
+    await playwright.expect(editor.get_by_role("button", name="Edit Leaf")).to_have_count(0)
+    await page.keyboard.press("Escape")
+    await playwright.expect(opener).to_be_focused()
+    await playwright.expect(
+        panel.get_by_role("rowheader", name="Supply Under Grid B", exact=True)
+    ).to_contain_text("Under Grid B")
+    await playwright.expect(panel.get_by_label("Group by")).to_have_value("1")
+    await playwright.expect(panel.locator(".date-picker")).to_have_attribute(
+        "data-day", "2026-11-16"
+    )
+
+
+async def test_sidebar_promotion_and_stale_edit(sidebar, hass):
+    page, _, entry, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    await panel.get_by_role("button", name="Configure meters").click()
+    editor = panel.get_by_role("dialog")
+    await editor.get_by_role("button", name="Edit Branch").click()
+    await editor.get_by_label("Upstream meter").select_option("grid")
+    await editor.get_by_role("button", name="Save meter").click()
+    await playwright.expect(
+        editor.get_by_role("heading", name="Count as an independent grid feed?")
+    ).to_be_visible()
+    assert entry.options["meters"][1]["parent_id"] == 1
+    await editor.get_by_role("button", name="Back to meters").click()
+    await editor.get_by_role("button", name="Edit Branch").click()
+    await editor.get_by_label("Upstream meter").select_option("grid")
+    await editor.get_by_role("button", name="Save meter").click()
+    # A Settings flow changes that branch while the sidebar confirmation is open.
+    options = hass.config_entries.options
+    flow = await options.async_init(entry.entry_id)
+    await options.async_configure(flow["flow_id"], {"next_step_id": "edit"})
+    await options.async_configure(flow["flow_id"], {"series": "4"})
+    await options.async_configure(
+        flow["flow_id"], {"series": "4", "label": "Updated branch", "parent": "1"}
+    )
+    await editor.get_by_role("button", name="Make independent grid feed").click()
+    await playwright.expect(editor.get_by_role("status")).to_contain_text("setup changed")
+    assert entry.options["meters"][1]["parent_id"] == 1
+    await editor.get_by_role("button", name="Back to meters").click()
+    await editor.get_by_role("button", name="Edit Updated branch").click()
+    await editor.get_by_label("Upstream meter").select_option("grid")
+    await editor.get_by_role("button", name="Save meter").click()
+    await editor.get_by_role("button", name="Make independent grid feed").click()
+    await playwright.expect(editor.get_by_role("status")).to_have_text("Meter configuration saved.")
+    assert entry.options["meters"][1]["parent_id"] is None
+    assert entry.options["meters"][2]["parent_id"] == 4
+    await page.keyboard.press("Escape")
+    hass.config_entries.async_update_entry(entry, options={"meters": []})
+    await panel.get_by_role("button", name="Configure meters").click()
+    await playwright.expect(
+        editor.get_by_text("Add an independent grid feed first.", exact=False)
+    ).to_be_visible()
+    await editor.get_by_role("button", name="Add meter").click()
+    await playwright.expect(editor.get_by_label("Upstream meter")).to_have_value("grid")
+
+
+async def test_read_only_user_can_view_but_cannot_open_editor(sidebar, hass_read_only_access_token):
+    page, origin, _, _ = sidebar
+    reader = await page.context.browser.new_context()
+    try:
+        await reader.add_init_script(
+            "localStorage.setItem('hassTokens', "
+            + json.dumps(
+                json.dumps(
+                    dict(
+                        access_token=hass_read_only_access_token,
+                        expires=time.time() * 1000 + 300000,
+                        hassUrl=origin,
+                        clientId=origin + "/",
+                        token_type="Bearer",
+                    )
+                )
+            )
+            + ")"
+        )
+        view = await reader.new_page()
+        await view.goto(origin + "/timescale-energy?date=2026-11-16")
+        panel = view.locator("timescale-energy-panel")
+        await playwright.expect(panel.locator(".headline")).to_have_text("7.2 kWh")
+        await playwright.expect(panel.get_by_role("button", name="Configure meters")).to_have_count(
+            0
+        )
+        await view.evaluate("document.querySelector('home-assistant').hass.connection.close()")
+    finally:
+        await reader.close()

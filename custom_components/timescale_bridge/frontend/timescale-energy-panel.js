@@ -1,3 +1,4 @@
+import { openMeterEditor } from "./meter-editor.js";
 import { createCalendar } from "./energy-calendar.js";
 
 // Electricity meters report Wh. All displayed periods use the same 30-minute delta series.
@@ -247,6 +248,7 @@ class TimescaleEnergyPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this.closeMeterEditor?.();
     this.dockEvents?.abort();
     this.generation++;
     this.stopMotion?.();
@@ -257,6 +259,7 @@ class TimescaleEnergyPanel extends HTMLElement {
       this.ha?.connected !== value?.connected ||
       !this.ha;
     this.ha = value;
+    if (this.configureMeters) this.configureMeters.hidden = !value?.user?.is_admin;
     if (this.menu) this.menu.hass = value;
     if (this.isConnected && this.date && (changed || this.date.max !== this.siteToday))
       this.load();
@@ -368,7 +371,13 @@ class TimescaleEnergyPanel extends HTMLElement {
       if (!event.composedPath().includes(more)) more.open = false;
     }, { capture: true, signal: this.dockEvents.signal });
     controls.append(picker, now, prev, next, more, calendar);
-    this.header.replaceChildren(title, button("Refresh", () => this.load()));
+    this.configureMeters = button("Configure meters", () => {
+      this.closeMeterEditor = openMeterEditor(this, this.configureMeters);
+    });
+    this.configureMeters.hidden = !this.ha?.user?.is_admin;
+    const actions = element("div", undefined, "header-actions");
+    actions.append(this.configureMeters, button("Refresh", () => this.load()));
+    this.header.replaceChildren(title, actions);
     this.footer.replaceChildren(controls);
   }
 

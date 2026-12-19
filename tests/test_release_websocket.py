@@ -11,6 +11,7 @@ import pytest
 
 pytest.importorskip("pytest_homeassistant")
 
+from homeassistant.data_entry_flow import InvalidData
 from homeassistant.setup import async_setup_component
 
 
@@ -84,7 +85,11 @@ async def test_ui_topology(hass, hass_ws_client, database, sample):
             menu = await options.async_init(entry.entry_id)
             picker = await options.async_configure(menu["flow_id"], {"next_step_id": action})
             assert picker["step_id"] == action
-            return await options.async_configure(menu["flow_id"], {"series": str(series)})
+            return (
+                picker
+                if action == "add"
+                else await options.async_configure(menu["flow_id"], {"series": str(series)})
+            )
 
         rows = [
             (1, "Feed A", None),
@@ -98,7 +103,8 @@ async def test_ui_topology(hass, hass_ws_client, database, sample):
         for sid, label, parent in rows:
             form = await choose("add", sid)
             saved = await options.async_configure(
-                form["flow_id"], {"label": label, "parent": str(parent or "grid")}
+                form["flow_id"],
+                {"series": str(sid), "label": label, "parent": str(parent or "grid")},
             )
             assert saved["type"] == "create_entry"
         client = await hass_ws_client(hass)
@@ -112,12 +118,21 @@ async def test_ui_topology(hass, hass_ws_client, database, sample):
         }
         assert (await choose("remove", 1))["reason"] == "has_children"
         form = await choose("edit", 1)
-        invalid = await options.async_configure(form["flow_id"], {"label": "Feed", "parent": "6"})
-        assert invalid["errors"]["parent"] == "invalid_parent"
+        assert "6" not in {
+            item["value"] for item in form["data_schema"].schema["parent"].config["options"]
+        }
+        with pytest.raises(InvalidData):
+            await options.async_configure(
+                form["flow_id"], {"series": "1", "label": "Feed", "parent": "6"}
+            )
         form = await choose("edit", 6)
-        saved = await options.async_configure(form["flow_id"], {"label": "Moved", "parent": "2"})
+        saved = await options.async_configure(
+            form["flow_id"], {"series": "6", "label": "Moved", "parent": "2"}
+        )
         assert saved["type"] == "create_entry"
-        assert (await choose("remove", 6))["type"] == "create_entry"
+        confirm = await choose("remove", 6)
+        assert confirm["step_id"] == "confirm_remove"
+        assert (await options.async_configure(confirm["flow_id"], {}))["type"] == "create_entry"
         assert await hass.config_entries.async_reload(entry.entry_id)
         assert len(entry.options["meters"]) == 6
         await client.close()
@@ -180,18 +195,29 @@ async def test_frontend_http_forms(hass, hass_client, hass_read_only_access_toke
         assert denied.status in (401, 403)
         menu = await post("/options/flow", {"handler": entry.entry_id})
         path = "/options/flow/" + menu["flow_id"]
+        denied = await client.post(
+            base + path,
+            json={"next_step_id": "add"},
+            headers={"Authorization": f"Bearer {hass_read_only_access_token}"},
+        )
+        assert denied.status in (401, 403)
         picker = await post(path, {"next_step_id": "add"})
         assert picker["step_id"] == "add"
-        assert "meter_a" in str(picker["data_schema"])
-        assert (await post(path, {"series": "1"}))["step_id"] == "meter"
-        missing = await client.post(base + path, json={"label": "Load", "parent": "999"})
+        assert "meter a" in str(picker["data_schema"])
+        missing = await client.post(
+            base + path, json={"series": "1", "label": "Load", "parent": "999"}
+        )
         assert missing.status == 400
-        assert (await post(path, {"label": "Feed A", "parent": "grid"}))["type"] == "create_entry"
+        assert (await post(path, {"series": "1", "label": "Feed A", "parent": "grid"}))[
+            "type"
+        ] == "create_entry"
         menu = await post("/options/flow", {"handler": entry.entry_id})
         path = "/options/flow/" + menu["flow_id"]
         await post(path, {"next_step_id": "add"})
         for unavailable in ("1", "3"):  # Already assigned and non-energy, respectively.
-            rejected = await client.post(base + path, json={"series": unavailable})
+            rejected = await client.post(
+                base + path, json={"series": unavailable, "parent": "grid"}
+            )
             assert rejected.status == 400
         flow = await hass.config_entries.flow.async_init(
             "timescale_bridge", context={"source": "reconfigure", "entry_id": entry.entry_id}
@@ -234,6 +260,7 @@ async def test_sidebar_lifecycle(hass, hass_ws_client, hass_client, database):
             (url, 'customElements.define("timescale-energy-panel"'),
             (url.replace("-panel.js", ".css"), ":host"),
             (url.replace("timescale-energy-panel.js", "energy-calendar.js"), "createCalendar"),
+            (url.replace("timescale-energy-panel.js", "meter-editor.js"), "openMeterEditor"),
         ):
             response = await http.get(path)
             assert response.status == 200
@@ -248,3 +275,80 @@ async def test_sidebar_lifecycle(hass, hass_ws_client, hass_client, database):
         assert await hass.config_entries.async_unload(entry.entry_id)
         assert hass.data[frontend.DATA_PANELS][PATH] is owner
         await client.close()
+
+
+async def test_meter_editor_stale_catalog_and_stable_ids(hass, hass_ws_client, database, sample):
+    from pytest_homeassistant.common import MockConfigEntry
+
+    initial = [
+        {"series_id": 1, "label": "Supply", "parent_id": None},
+        {"series_id": 2, "label": "Branch", "parent_id": 1},
+    ]
+    entry = MockConfigEntry(
+        domain="timescale_bridge", data={}, options={"meters": initial, "other": 42}
+    )
+    entry.add_to_hass(hass)
+    sample["catalog"].extend(
+        {"id": i, "metric": "temperature", "device": "Sensor", "subtype": ""} for i in range(4, 505)
+    )
+    sample["catalog"].append(
+        {"id": 508, "metric": "energy", "device": "Replacement", "subtype": ""}
+    )
+    with patch("custom_components.timescale_bridge.Database.open", return_value=database):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        manager = hass.config_entries.options
+
+        async def begin(action, sid=None):
+            flow = await manager.async_init(entry.entry_id)
+            form = await manager.async_configure(flow["flow_id"], {"next_step_id": action})
+            if sid is not None:
+                form = await manager.async_configure(form["flow_id"], {"series": str(sid)})
+            return form
+
+        async def write(form, **data):
+            return await manager.async_configure(form["flow_id"], data)
+
+        first = await begin("edit", 1)
+        another = await begin("edit", 1)
+        promotion = await begin("edit", 2)
+        confirm = await write(promotion, series="2", label="Branch", parent="grid")
+        assert confirm["step_id"] == "confirm_grid"
+        assert entry.options["meters"] == initial
+        assert (await write(first, series="508", label="Supply", parent="grid"))[
+            "type"
+        ] == "create_entry"
+        assert (await write(another, series="1", label="Obsolete", parent="grid"))[
+            "reason"
+        ] == "stale"
+        assert (await write(confirm))["reason"] == "stale"
+        assert entry.options["other"] == 42
+        assert entry.options["meters"] == [
+            {"series_id": 508, "label": "Supply", "parent_id": None, "meter_id": 1},
+            {"series_id": 2, "label": "Branch", "parent_id": 508},
+        ]
+        # The previously released series may be used by a different logical meter.
+        form = await begin("add")
+        await write(form, series="1", label="Second feed", parent="grid")
+        logical_ids = [m.get("meter_id", m["series_id"]) for m in entry.options["meters"]]
+        assert len(set(logical_ids)) == 3
+        assert logical_ids[:2] == [1, 2]
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        client = await hass_ws_client(hass)
+        await client.send_json({"id": 1, "type": "timescale_bridge/topology"})
+        meters = (await client.receive_json())["result"]["meters"]
+        assert [m["series_id"] for m in meters] == [508, 2, 1]
+        assert all(set(m) == {"series_id", "label", "parent_id"} for m in meters)
+        assert meters[1]["parent_id"] == 508
+        await client.close()
+
+        form = await begin("edit", 2)
+        confirm = await write(form, series="2", label="Branch", parent="grid")
+        assert confirm["step_id"] == "confirm_grid"
+        assert (await write(confirm))["type"] == "create_entry"
+        assert entry.options["meters"][1]["parent_id"] is None
+
+        sample["catalog"].append({"id": 510, "metric": "energy", "device": "Spare", "subtype": ""})
+        form = await begin("add")
+        sample["catalog"][-1]["metric"] = "temperature"
+        assert (await write(form, series="510", parent="grid"))["reason"] == "stale"
+        assert len(entry.options["meters"]) == 3

@@ -51,9 +51,15 @@
         }
       },
       "add": {
-        "title": "Choose an energy series",
+        "title": "Add meter",
         "data": {
-          "series": "Energy series"
+          "series": "Timescale energy series",
+          "label": "Display name",
+          "parent": "Upstream meter"
+        },
+        "data_description": {
+          "parent": "Choose the meter that includes this usage, or None for an independent grid feed.",
+          "label": "Leave blank to use the name from the series."
         }
       },
       "edit": {
@@ -69,11 +75,23 @@
         }
       },
       "meter": {
-        "title": "Meter details",
+        "title": "Edit meter",
         "data": {
+          "series": "Timescale energy series",
           "label": "Display name",
-          "parent": "Upstream meter or independent grid feed"
+          "parent": "Upstream meter"
+        },
+        "data_description": {
+          "parent": "Choose the meter that includes this usage, or None for an independent grid feed."
         }
+      },
+      "confirm_remove": {
+        "title": "Remove {meter}?",
+        "description": "Removing this meter changes the hierarchy for past and future views. Its Timescale readings will be kept."
+      },
+      "confirm_grid": {
+        "title": "Count as an independent grid feed?",
+        "description": "This meter and its downstream devices will move to grid level. Its usage will count separately in totals, including for past dates. Confirm only if its usage is independent of the other grid feeds."
       }
     },
     "error": {
@@ -82,9 +100,9 @@
     },
     "abort": {
       "cannot_connect": "Replica unavailable.",
-      "no_series": "No more available energy series.",
+      "no_series": "There are no unassigned energy series in the catalog.",
       "no_meters": "Add a meter first.",
-      "has_children": "Move or remove downstream meters first.",
+      "has_children": "This meter has downstream devices. Edit each device and choose its intended upstream meter before removing this one.",
       "stale": "The catalog or topology changed. Reopen the editor."
     }
   }

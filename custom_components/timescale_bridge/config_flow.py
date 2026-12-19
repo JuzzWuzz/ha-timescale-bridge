@@ -1,5 +1,8 @@
 """Administrator setup and meter topology editor."""
 
+import asyncio
+from collections import Counter
+
 import asyncpg
 import voluptuous as vol
 from homeassistant import config_entries
@@ -82,52 +85,96 @@ class SetupFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="adopt", data_schema=vol.Schema({}))
 
 
-class MeterOptions(config_entries.OptionsFlow):
-    """One atomic edit per options flow. IDs are catalog series IDs."""
+def _select(choices):
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=[{"value": value, "label": text} for value, text in choices.items()],
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
 
-    cursor = 0
+
+def _meter_paths(nodes, exclude=None):
+    """Build parent-before-child choices, omitting the entire excluded subtree."""
+    children = {}
+    for node in nodes:
+        children.setdefault(node["parent_id"], []).append(node)
+    duplicates = Counter((n["parent_id"], n["label"]) for n in nodes)
+    paths = {}
+    stack = [(None, "")]
+    while stack:
+        parent, prefix = stack.pop()
+        if parent is not None:
+            paths[str(parent)] = prefix
+        for node in sorted(
+            children.get(parent, []),
+            key=lambda n: (n["label"].casefold(), n["series_id"]),
+            reverse=True,
+        ):
+            sid = node["series_id"]
+            if sid != exclude and str(sid) not in paths:
+                name = node["label"]
+                if duplicates[parent, name] > 1:
+                    name = f"{name} (#{sid})"
+                stack.append((sid, f"{prefix} › {name}" if prefix else name))
+    return paths
+
+
+async def _energy_choices(bridge, assigned):
+    """Read catalog metadata in keyset pages; never fetch historical samples."""
+    choices = {}
+    after = 0
+    while after is not None:
+        page = await bridge.request({"type": DOMAIN + "/catalog", "after_id": after, "limit": 500})
+        for row in page["series"]:
+            sid = row["id"]
+            if sid in assigned or row["metric"] != "energy":
+                continue
+            device = " ".join(row["device"].replace("_", " ").split()) or f"Series #{sid}"
+            subtype = " ".join((row["subtype"] or "").replace("_", " ").split())
+            choices[sid] = (device, f"{device} · {subtype}" if subtype else device)
+        after = page["next_after_id"]
+    return dict(sorted(choices.items(), key=lambda item: (item[1][1].casefold(), item[0])))
+
+
+def _replace_meter(meters, previous, series, label, parent):
+    """Swap one catalog binding and its direct children's series-based links together."""
+    nodes = {n["series_id"]: n for n in meters}
+    old = nodes.get(previous, {})
+    node = {**old, "series_id": series, "label": label, "parent_id": parent}
+    # Legacy rows have an implicit logical ID equal to their original series.
+    # A freed series can be assigned again, but its old meter keeps its identity.
+    if old:
+        logical_id = old.get("meter_id", previous)
+    else:
+        used = {n.get("meter_id", n["series_id"]) for n in meters}
+        logical_id = max(used) + 1 if series in used else series
+    if logical_id != series:
+        node["meter_id"] = logical_id
+    nodes[previous if old else series] = node
+    if old and previous != series:
+        for key, child in nodes.items():
+            if child["parent_id"] == previous:
+                nodes[key] = {**child, "parent_id": series}
+    return list(nodes.values())
+
+
+class MeterOptions(config_entries.OptionsFlow):
+    """Edit one config-entry topology atomically using HA's admin options endpoint."""
+
     selected = None
+    catalog = None
 
     @property
     def meters(self):
         return self.config_entry.options.get("meters", [])
 
     async def async_step_init(self, user_input=None):
+        self.initial = list(self.meters)
         return self.async_show_menu(step_id="init", menu_options=["add", "edit", "remove"])
 
     async def async_step_add(self, user_input=None):
-        bridge = self.hass.data.get(DOMAIN)
-        if not bridge:
-            return self.async_abort(reason="cannot_connect")
-        try:
-            page = await bridge.request(
-                {"type": DOMAIN + "/catalog", "after_id": self.cursor, "limit": 200}
-            )
-        except BridgeError:
-            return self.async_abort(reason="cannot_connect")
-        assigned = {node["series_id"] for node in self.meters}
-        choices = {
-            str(r["id"]): f"{r['device']} / {r['metric']} / {r['subtype']} (#{r['id']})"
-            for r in page["series"]
-            if r["metric"] == "energy" and r["id"] not in assigned
-        }
-        if page["next_after_id"] is not None:
-            choices["next"] = "Next catalog page"
-        if user_input:
-            value = user_input["series"]
-            if value not in choices:
-                return self.async_abort(reason="stale")
-            if value == "next":
-                self.cursor = page["next_after_id"]
-                return await self.async_step_add()
-            self.selected = int(value)
-            self.original = None
-            return await self.async_step_meter()
-        if not choices:
-            return self.async_abort(reason="no_series")
-        return self.async_show_form(
-            step_id="add", data_schema=vol.Schema({vol.Required("series"): vol.In(choices)})
-        )
+        return await self._details("add", user_input)
 
     async def async_step_edit(self, user_input=None):
         return await self._choose("edit", user_input)
@@ -136,21 +183,31 @@ class MeterOptions(config_entries.OptionsFlow):
         return await self._choose("remove", user_input)
 
     async def _choose(self, step, user_input):
-        choices = {str(n["series_id"]): f"{n['label']} (#{n['series_id']})" for n in self.meters}
+        choices = _meter_paths(self.initial)
         if not choices:
             return self.async_abort(reason="no_meters")
-        if user_input:
-            self.selected = int(user_input["series"])
-            self.original = next((n for n in self.meters if n["series_id"] == self.selected), None)
-            if not self.original:
+        if user_input is not None:
+            if self.meters != self.initial or user_input["series"] not in choices:
                 return self.async_abort(reason="stale")
+            self.selected = int(user_input["series"])
             if step == "edit":
                 return await self.async_step_meter()
-            if any(n["parent_id"] == self.selected for n in self.meters):
-                return self.async_abort(reason="has_children")
+            return await self.async_step_confirm_remove()
+        return self.async_show_form(
+            step_id=step, data_schema=vol.Schema({vol.Required("series"): _select(choices)})
+        )
+
+    async def async_step_confirm_remove(self, user_input=None):
+        if self.initial != self.meters:
+            return self.async_abort(reason="stale")
+        if any(n["parent_id"] == self.selected for n in self.meters):
+            return self.async_abort(reason="has_children")
+        if user_input is not None:
             return self._save([n for n in self.meters if n["series_id"] != self.selected])
         return self.async_show_form(
-            step_id=step, data_schema=vol.Schema({vol.Required("series"): vol.In(choices)})
+            step_id="confirm_remove",
+            description_placeholders={"meter": _meter_paths(self.initial)[str(self.selected)]},
+            data_schema=vol.Schema({}),
         )
 
     def _save(self, nodes):
@@ -159,46 +216,81 @@ class MeterOptions(config_entries.OptionsFlow):
         )
 
     async def async_step_meter(self, user_input=None):
-        old = self.original or {}
-        nodes = {n["series_id"]: n for n in self.meters}
-        parents = {"grid": "Independent grid feed"}
-        parents.update(
-            {str(i): f"{n['label']} (#{i})" for i, n in nodes.items() if i != self.selected}
-        )
+        return await self._details("meter", user_input)
+
+    async def async_step_confirm_grid(self, user_input=None):
+        if self.meters != self.initial:
+            return self.async_abort(reason="stale")
+        if user_input is None:
+            return self.async_show_form(step_id="confirm_grid", data_schema=vol.Schema({}))
+        return await self._details("meter", self.pending, confirmed=True)
+
+    async def _details(self, step, user_input, *, confirmed=False):
+        bridge = self.hass.data.get(DOMAIN)
+        if bridge is None:
+            return self.async_abort(reason="cannot_connect")
+        nodes = {n["series_id"]: n for n in self.initial}
+        old = nodes.get(self.selected, {})
+        try:
+            if self.catalog is None:
+                async with asyncio.timeout(30):
+                    self.catalog = await _energy_choices(bridge, nodes.keys() - {self.selected})
+        except CONNECTION_ERRORS:
+            return self.async_abort(reason="cannot_connect")
+        choices = {str(sid): f"{name} (#{sid})" for sid, (_, name) in self.catalog.items()}
+        if old and str(self.selected) not in choices:
+            choices[str(self.selected)] = f"{old['label']} (#{self.selected}, unavailable)"
+        if not choices:
+            return self.async_abort(reason="no_series")
+        parents = {
+            "grid": "None — independent grid feed",
+            **_meter_paths(self.initial, self.selected),
+        }
         errors = {}
-        if user_input:
-            if nodes.get(self.selected) != self.original:
+        if user_input is not None:
+            if user_input["series"] not in choices or user_input["parent"] not in parents:
                 return self.async_abort(reason="stale")
-            label = user_input["label"].strip()
-            value = user_input["parent"]
-            if not label:
-                errors["label"] = "empty_label"
-            elif value not in parents:
-                errors["parent"] = "invalid_parent"
-            else:
-                parent = None if value == "grid" else int(value)
-                ancestor = parent
-                visited = {self.selected}
-                while ancestor is not None and ancestor not in visited:
-                    visited.add(ancestor)
-                    ancestor = nodes[ancestor]["parent_id"]
-                if ancestor is None:
-                    nodes[self.selected] = {
-                        "series_id": self.selected,
-                        "label": label,
-                        "parent_id": parent,
-                    }
-                    return self._save(list(nodes.values()))
-                errors["parent"] = "invalid_parent"
+            sid = int(user_input["series"])
+            if sid != self.selected:
+                try:
+                    rows = await bridge.database.lookup([sid])
+                except CONNECTION_ERRORS:
+                    return self.async_abort(reason="cannot_connect")
+                if not any(r["id"] == sid and r["metric"] == "energy" for r in rows):
+                    return self.async_abort(reason="stale")
+            if self.meters != self.initial:
+                return self.async_abort(reason="stale")
+            label = user_input.get("label", "").strip()
+            if not label and not old:
+                label = self.catalog[sid][0]
+            if label:
+                parent = user_input["parent"]
+                if old.get("parent_id") is not None and parent == "grid" and not confirmed:
+                    self.pending = dict(user_input)
+                    return await self.async_step_confirm_grid()
+                updated = _replace_meter(
+                    self.initial,
+                    self.selected,
+                    sid,
+                    label,
+                    None if parent == "grid" else int(parent),
+                )
+                return self._save(updated)
+            errors["label"] = "empty_label"
+        series = (
+            vol.Required("series", default=str(self.selected)) if old else vol.Required("series")
+        )
+        parent_field = vol.Required("parent")
+        if old or not nodes:
+            parent_field = vol.Required("parent", default=str(old.get("parent_id") or "grid"))
         return self.async_show_form(
-            step_id="meter",
+            step_id=step,
             errors=errors,
             data_schema=vol.Schema(
                 {
-                    vol.Required("label", default=old.get("label", "")): str,
-                    vol.Required("parent", default=str(old.get("parent_id") or "grid")): vol.In(
-                        parents
-                    ),
+                    series: _select(choices),
+                    vol.Optional("label", default=old.get("label", "")): str,
+                    parent_field: _select(parents),
                 }
             ),
         )
