@@ -32,6 +32,8 @@ Open **Timescale Energy** in the sidebar or go to `/timescale-energy`. The page 
 
 The headline and stacked chart count independent grid feeds once. The breakdown shows each meter under its immediate parent. **Untracked** is what remains after subtracting that meter’s direct children in the same intervals. Negative residuals flag a mismatch for review. All three periods use the same 30-minute Wh deltas, grouped for display in kWh. The bridge uses Johannesburg calendar boundaries even when the browser is in another time zone. Day view defaults to hourly bars and also offers half-hour bars. A saved Day view with daily grouping opens at hourly resolution.
 
+Week and Month start with daily bars. Select a bar or a gap to check the total and each grid feed, then choose **Open day** to see that date in Day view. Use the arrow keys to move between readings, Enter to inspect and Escape to close. Future intervals are unavailable. For hourly and half-hourly detail, scroll horizontally or pick a date in the calendar to jump within the current period. The vertical scale stays visible.
+
 - A fully covered total includes every expected interval and feed. **Partial** means the number is the measured subtotal for available readings. An asterisk marks a partly observed bar.
 - A closed interval with no usable readings leaves a gap. A fully missing day in a daily chart shows ×. A measured zero shows 0.
 - Open intervals are still in progress or in the future. They remain blank until they close. Before the first interval closes, the total shows **No data**.

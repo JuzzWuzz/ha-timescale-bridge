@@ -95,13 +95,17 @@ function meterTree(response) {
   return { roots, rows, meters: [...byId.values()] };
 }
 
-async function readEnergy(hass, meters, range, current) {
-  // Daily chunks preserve the bridge's historical delta semantics at every display scale.
-  // Request batches sequentially to respect both the 8-series and active-request limits.
-  const closedEnd = Math.max(
+function closedBoundary(range) {
+  return Math.max(
     range.start,
     Math.min(range.end, Math.floor(Date.now() / HALF_HOUR) * HALF_HOUR),
   );
+}
+
+async function readEnergy(hass, meters, range, current) {
+  // Daily chunks preserve the bridge's historical delta semantics at every display scale.
+  // Request batches sequentially to respect both the 8-series and active-request limits.
+  const closedEnd = closedBoundary(range);
   for (let start = range.start; start < closedEnd; start += DAY) {
     const end = Math.min(start + DAY, closedEnd);
     const length = (end - start) / HALF_HOUR;
@@ -266,6 +270,7 @@ class TimescaleEnergyPanel extends HTMLElement {
 
   disconnectedCallback() {
     this.closeMeterEditor?.();
+    this.view?.observer.disconnect();
     this.dockEvents?.abort();
     this.generation++;
     this.stopMotion?.();
@@ -322,7 +327,7 @@ class TimescaleEnergyPanel extends HTMLElement {
     const calendar = createCalendar(picker, date, () => this.siteToday, (day) => {
       this.selectedDay = day;
       this.saveSelection();
-      this.load();
+      this.load(true);
     });
     const goNow = () => {
       this.selectedDay = null;
@@ -354,6 +359,7 @@ class TimescaleEnergyPanel extends HTMLElement {
       const input = element("input");
       input.type = "radio";
       input.name = "period";
+      input.value = period;
       input.checked = period === this.period;
       input.addEventListener("change", () => {
         this.period = period;
@@ -400,6 +406,7 @@ class TimescaleEnergyPanel extends HTMLElement {
 
   message(title, detail) {
     this.stopMotion?.();
+    this.view?.observer.disconnect();
     this.view = null;
     this.data = null;
     const card = element("section", undefined, "card message");
@@ -408,7 +415,7 @@ class TimescaleEnergyPanel extends HTMLElement {
     this.main.replaceChildren(card);
   }
 
-  async load() {
+  async load(calendarPick = false) {
     this.date.max = this.siteToday;
     if (this.ha?.config && this.selectedDay > this.date.max) this.selectedDay = null;
     this.date.value = this.day;
@@ -429,7 +436,16 @@ class TimescaleEnergyPanel extends HTMLElement {
       this.message("Waiting for Home Assistant", "Readings will load when connected.");
       return;
     }
+    // A date inside an already loaded week or month changes the focus only.
+    // Refresh and a newly closed half hour still require a fresh read.
+    if (calendarPick && this.period !== "day" && this.data?.period === this.period &&
+        range.start === this.data.range.start && !this.view.groupBy.disabled &&
+        this.data.closedEnd === closedBoundary(range)) {
+      this.positionPlot();
+      return;
+    }
     if (this.view) {
+      this.view.card.querySelector(".reading-detail")?.close();
       this.view.groupBy.disabled = true;
       this.view.svg.setAttribute("aria-busy", "true");
     } else {
@@ -528,8 +544,23 @@ class TimescaleEnergyPanel extends HTMLElement {
       caption.setAttribute("role", "status");
       const legend = element("div");
       head.append(element("h2", "Grid usage"), group);
-      card.append(head, caption, legend);
-      this.view = { card, caption, groupBy, legend };
+      const frame = element("div", undefined, "chart-frame");
+      const axis = element("div", undefined, "chart-axis");
+      axis.setAttribute("aria-hidden", "true");
+      const plot = element("div", undefined, "chart-plot");
+      frame.append(axis, plot);
+      card.append(head, caption, frame, legend);
+      const observer = new ResizeObserver(() => {
+        if (this.view?.plot === plot && !groupBy.disabled && this.view.bucket === 48 &&
+            plot.clientWidth !== this.view.width) this.renderChart();
+      });
+      observer.observe(plot);
+      const openDay = day => {
+        this.selectedDay = day;
+        this.footer.querySelector('input[value="day"]').click();
+        this.picker.focus({ preventScroll: true });
+      };
+      this.view = { card, caption, groupBy, legend, frame, axis, plot, observer, openDay };
       this.main.replaceChildren(summary, card, sources);
     } else {
       this.view.summary.replaceWith(summary);
@@ -546,7 +577,30 @@ class TimescaleEnergyPanel extends HTMLElement {
     view.groupBy.disabled = false;
     view.groupBy.value = this.bucket;
     view.caption.textContent = bounds;
-    const [next, legend] = usageChart(tree.roots, range, this.bucket, closedEnd);
+    this.renderChart();
+  }
+
+  positionPlot() {
+    const { plot } = this.view;
+    if (this.period === "day" || this.bucket === 48) {
+      plot.scrollLeft = 0;
+      return;
+    }
+    const { range, closedEnd } = this.data;
+    const offset = Date.parse(this.day) - Date.parse(range.first);
+    // For today, center the elapsed part of the day rather than future slots.
+    const elapsed = Math.max(0, Math.min(DAY, closedEnd - range.start - offset));
+    const slot = (offset + elapsed / 2) / (this.bucket * HALF_HOUR);
+    plot.scrollLeft = slot * SLOT_WIDTH - plot.clientWidth / 2;
+  }
+
+  renderChart() {
+    const { tree, range, closedEnd, period } = this.data;
+    const view = this.view;
+    const multi = period !== "day";
+    view.frame.classList.toggle("multi", multi);
+    const [next, legend] = usageChart(tree.roots, range, this.bucket, closedEnd, view);
+    const moved = view.date !== range.first || view.bucket !== this.bucket || view.period !== period;
     const topology = JSON.stringify(tree.rows.map(({ meter }) => [meter.id, meter.parent]));
     const animate = view.period === "day" && this.data.period === "day" &&
       view.date !== range.first && view.bucket === this.bucket && view.topology === topology &&
@@ -555,9 +609,9 @@ class TimescaleEnergyPanel extends HTMLElement {
     if (animate) {
       this.stopMotion = transitionDayChart(view.svg, next);
     } else {
-      if (view.svg) view.svg.replaceWith(next);
-      else view.legend.before(next);
+      view.plot.replaceChildren(next);
       view.svg = next;
+      if (moved) this.positionPlot();
       this.stopMotion = null;
     }
     view.svg.removeAttribute("aria-busy");
@@ -569,7 +623,11 @@ class TimescaleEnergyPanel extends HTMLElement {
 const PLOT_HEIGHT = 120;
 const PLOT_BASE = 8 + PLOT_HEIGHT;
 
-function usageChart(roots, range, size, closedEnd) {
+const SLOT_WIDTH = 10;
+const weekday = new Intl.DateTimeFormat(undefined, { weekday: "short", timeZone: ZONE });
+const shortDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", timeZone: ZONE });
+
+function usageChart(roots, range, size, closedEnd, view) {
   const groups = [];
   const step = size * HALF_HOUR;
   let peak = 0;
@@ -582,7 +640,10 @@ function usageChart(roots, range, size, closedEnd) {
     if (sum.wh !== null) peak = Math.max(peak, sum.wh);
     groups.push({ time, values, sum });
   }
-  const width = 600;
+  const multi = range.end - range.start > DAY;
+  const left = multi ? 0 : 44;
+  const height = multi ? 180 : PLOT_HEIGHT;
+  const base = multi ? 196 : PLOT_BASE;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   const shape = (tag, attributes, text) => {
     const node = document.createElementNS(svg.namespaceURI, tag);
@@ -590,35 +651,69 @@ function usageChart(roots, range, size, closedEnd) {
     if (text !== undefined) node.textContent = text;
     return node;
   };
-  svg.setAttribute("viewBox", "0 0 650 155");
+  const ceiling = peak || 1000;
+  view.axis.replaceChildren();
+  if (multi) {
+    for (const fraction of [0, 0.5, 1]) {
+      const tick = element("span", formatNumber.format(ceiling * fraction / 1000));
+      tick.style.top = base - height * fraction + "px";
+      view.axis.append(tick);
+    }
+  }
+  view.width = view.plot.clientWidth;
+  const width = !multi ? 600 : size === 48 ? Math.max(1, view.width) : SLOT_WIDTH * groups.length;
+  svg.setAttribute("viewBox", multi ? `0 0 ${width} 240` : "0 0 650 155");
+  if (multi) svg.style.width = width + "px";
   svg.setAttribute("role", "group");
   svg.setAttribute("aria-label", "Stacked grid usage in kilowatt-hours");
-  const ceiling = peak || 1000;
   svg.dataset.ceiling = ceiling;
   for (const fraction of [0, 0.5, 1]) {
-    const y = 8 + PLOT_HEIGHT * (1 - fraction);
-    svg.append(
-      shape("line", { x1: 44, x2: 644, y1: y, y2: y, class: "grid" }),
-      shape(
-        "text",
-        { x: 38, y: y + 4, "text-anchor": "end", "data-tick": fraction },
-        formatNumber.format((ceiling * fraction) / 1000),
-      ),
-    );
+    const y = base - height * fraction;
+    svg.append(shape("line", { x1: left, x2: left + width, y1: y, y2: y, class: "grid" }));
+    if (!multi) {
+      const text = formatNumber.format(ceiling * fraction / 1000);
+      svg.append(shape("text", { x: 38, y: y + 4, "text-anchor": "end", "data-tick": fraction }, text));
+    }
   }
-  const label = (time) => (size === 48 ? formatDay.format(time) : clock.format(time));
   const barWidth = width / groups.length;
+  const stride = [1, 2, 5, 10].find(n => n * barWidth >= 24) ?? 10;
   groups.forEach(({ time, values, sum }, i) => {
-    const x = 44 + i * barWidth;
+    const slot = left + i * barWidth;
+    const x = multi ? slot + barWidth * 0.07 : slot;
+    if (multi) {
+      const center = { x: slot + barWidth / 2, y: 214, "text-anchor": "middle", class: "slot-label" };
+      if (size !== 48) {
+        const halfHours = (i * size) % 48;
+        if (halfHours === 0) {
+          svg.append(shape("line", { x1: slot, x2: slot, y1: 16, y2: base, class: "grid" }));
+        }
+        if (i % 12 === 0) {
+          const tick = { ...center, x: Math.max(22, center.x) };
+          svg.append(shape("text", tick, clock.format(time)));
+          svg.append(shape("text", { ...tick, y: 231 }, shortDate.format(time)));
+        }
+      } else if (groups.length === 7) {
+        svg.append(shape("text", center, weekday.format(time)));
+        svg.append(shape("text", { ...center, y: 231 }, new Date(Date.parse(range.first) + i * DAY).getUTCDate()));
+      } else if (!i || (i + 1) % stride === 0) {
+        const x = Math.min(width - 8, Math.max(5, center.x));
+        svg.append(shape("text", { ...center, x }, i + 1));
+      }
+    }
     const stamp = formatDay.format(time) + " " + clock.format(time);
     const open = time >= closedEnd;
     const status = open ? "Open interval" : displayEnergy(sum);
     const group = shape("g", { "data-slot": i * size, "aria-label": stamp + " · " + status, role: "group" });
     group.append(shape("title", {}, stamp + " · " + status));
-    let y = PLOT_BASE;
+    if (multi && !open) {
+      group.setAttribute("role", "button");
+      group.setAttribute("tabindex", i ? "-1" : "0");
+      group.append(shape("path", { d: `M${slot} 0h${barWidth}v${base}h-${barWidth}Z`, fill: "transparent" }));
+    }
+    let y = base;
     values.forEach((reading, j) => {
       if (reading.wh === null) return;
-      const h = (PLOT_HEIGHT * reading.wh) / ceiling;
+      const h = (height * reading.wh) / ceiling;
       y -= h;
       const rect = shape("rect", {
         "data-feed": roots[j].id,
@@ -642,16 +737,20 @@ function usageChart(roots, range, size, closedEnd) {
     if (marker) {
       group.append(shape("text", {
         x: x + barWidth * 0.43,
-        y: Math.max(8, y - 3),
+        y: Math.max(multi ? 11 : 8, y - 3),
         "text-anchor": "middle",
       }, marker));
     }
     svg.append(group);
   });
-  svg.append(
-    shape("text", { x: 44, y: 149, "data-bound": "start" }, label(range.start)),
-    shape("text", { x: 644, y: 149, "data-bound": "end", "text-anchor": "end" }, label(range.end - step)),
-  );
+  if (multi) {
+    bindInspection(svg, groups, roots, size, range, view);
+  } else {
+    svg.append(
+      shape("text", { x: 44, y: 149, "data-bound": "start" }, clock.format(range.start)),
+      shape("text", { x: 644, y: 149, "data-bound": "end", "text-anchor": "end" }, clock.format(range.end - step)),
+    );
+  }
   const legend = element("ul");
   roots.forEach((m, i) => {
     const item = element("li", m.label);
@@ -659,6 +758,80 @@ function usageChart(roots, range, size, closedEnd) {
     legend.append(item);
   });
   return [svg, legend];
+}
+
+// One tab stop for the whole plot, including days with zero or missing readings.
+function bindInspection(svg, groups, roots, size, range, view) {
+  const slots = svg.querySelectorAll('g[role="button"]');
+  if (!slots.length) return;
+  function focusSlot(index) {
+    svg.querySelector('[tabindex="0"]').setAttribute("tabindex", "-1");
+    slots[index].setAttribute("tabindex", "0");
+    slots[index].focus({ preventScroll: true });
+    slots[index].scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+  function inspect(event) {
+    const slot = event.target.closest('g[role="button"]');
+    if (!slot || view.groupBy.disabled) return;
+    let index = Number(slot.dataset.slot) / size;
+    if (event.type === "keydown") {
+      const target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: slots.length - 1 }[event.key];
+      if (target !== undefined) {
+        event.preventDefault();
+        if (slots[target]) focusSlot(target);
+        return;
+      }
+      if (!["Enter", " "].includes(event.key)) return;
+      event.preventDefault();
+    }
+    focusSlot(index);
+    const dialog = element("dialog", undefined, "reading-detail");
+    dialog.setAttribute("aria-label", "Grid usage details");
+    const header = element("div", undefined, "card-head");
+    const title = element("h2");
+    const previous = button("Previous reading", () => show(index - 1), "‹");
+    const next = button("Next reading", () => show(index + 1), "›");
+    header.append(previous, title, next);
+    const amount = element("strong");
+    const list = element("ul");
+    const actions = element("div", undefined, "calendar-actions");
+    const open = button("Open day", () => {
+      dialog.close();
+      view.openDay(isoDay(Date.parse(range.first) + Math.floor(index * size / 48) * DAY));
+    });
+    actions.append(button("Close", () => dialog.close()), open);
+    dialog.append(header, amount, list, actions);
+    dialog.setAttribute("aria-live", "polite");
+    function show(i) {
+      if (!slots[i]) return;
+      index = i;
+      const { time, values, sum } = groups[i];
+      title.textContent = weekday.format(time) + " " + formatDay.format(time);
+      if (size !== 48) title.append(" · " + clock.format(time));
+      previous.disabled = !i;
+      next.disabled = i === slots.length - 1;
+      amount.textContent = displayEnergy(sum);
+      list.replaceChildren(...roots.map((meter, j) => {
+        const row = element("li");
+        row.style.setProperty("--feed-color", colors[j % colors.length]);
+        row.append(element("span", meter.label), element("span", displayEnergy(values[j])));
+        return row;
+      }));
+    }
+    dialog.addEventListener("keydown", event => {
+      if (event.key === "ArrowLeft") show(index - 1);
+      if (event.key === "ArrowRight") show(index + 1);
+    });
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      if (svg.isConnected && !view.groupBy.disabled) focusSlot(index);
+    }, { once: true });
+    show(index);
+    view.card.append(dialog);
+    dialog.showModal();
+  }
+  svg.addEventListener("click", inspect);
+  svg.addEventListener("keydown", inspect);
 }
 
 // Slot and feed identify a visual bar only. All values, timestamps, coverage and

@@ -751,3 +751,123 @@ async def test_meter_name_defaults_and_overrides(sidebar, sample):
     ).to_be_visible()
     assert entry.options["meters"][-1]["auto_label"] is True
     assert entry.options["meters"][-1]["parent_id"] == 1
+
+
+async def test_week_month_inspection_and_drilldown(sidebar, database):
+    page, origin, _, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    nav = panel.get_by_role("navigation")
+    group = panel.get_by_label("Group by")
+    detail = panel.get_by_role("dialog", name="Grid usage details")
+    bars = panel.locator('svg > g[role="button"]')
+    await page.clock.set_fixed_time(datetime.fromisoformat("2026-12-19T12:00:00+00:00"))
+    await choose_date(nav, "2026-11-18")
+    await group.select_option("1")
+    await choose_period(nav, "week")
+    await playwright.expect(bars).to_have_count(7)
+    assert await panel.locator(".slot-label").all_text_contents() == [
+        "Mon",
+        "16",
+        "Tue",
+        "17",
+        "Wed",
+        "18",
+        "Thu",
+        "19",
+        "Fri",
+        "20",
+        "Sat",
+        "21",
+        "Sun",
+        "22",
+    ]
+    await bars.first.focus()
+    await page.keyboard.press("ArrowRight")
+    await page.keyboard.press("ArrowRight")
+    await page.keyboard.press("Enter")
+    await playwright.expect(detail.locator("strong")).to_have_text("4.8 kWh · Partial")
+    await playwright.expect(detail.locator("li span:last-child")).to_have_text(
+        ["1.6 kWh · Partial", "3.2 kWh · Partial"]
+    )
+    await page.keyboard.press("ArrowRight")
+    await playwright.expect(detail.locator("strong")).to_have_text("0 kWh")
+    await detail.get_by_role("button", name="Next reading").click()
+    await playwright.expect(detail.locator("strong")).to_have_text("No data")
+    await page.keyboard.press("Escape")
+    await playwright.expect(bars.nth(4)).to_be_focused()
+
+    await page.set_viewport_size({"width": 375, "height": 820})
+    await choose_period(nav, "month")
+    await playwright.expect(bars).to_have_count(30)
+    plot = panel.locator(".chart-plot")
+    assert await plot.evaluate("""p => p.scrollWidth === p.clientWidth &&
+        [...p.querySelectorAll('.slot-label')].every(t => {
+          const b = t.getBoundingClientRect(), r = p.getBoundingClientRect();
+          return b.left >= r.left && b.right <= r.right;
+        })""")
+    await bars.nth(17).tap()
+    await playwright.expect(detail.locator("h2")).to_contain_text("Nov 18, 2026")
+    await detail.get_by_role("button", name="Open day").tap()
+    await playwright.expect(group).to_have_value("1")
+    await playwright.expect(panel.locator(".headline")).to_have_text("4.8 kWh · Partial")
+    await playwright.expect(page).to_have_url(
+        origin + "/timescale-energy?date=2026-11-18&group=half-hour"
+    )
+    await playwright.expect(
+        panel.locator(".chart-plot svg > g").nth(16).locator("rect")
+    ).to_have_count(0)
+
+    await choose_period(nav, "month")
+    await playwright.expect(bars).to_have_count(30)
+    database.lookup.reset_mock()
+    for size, slots in (("2", 24), ("1", 48)):
+        await group.select_option(size)
+        await playwright.expect(bars).to_have_count(30 * slots)
+        assert await panel.evaluate("p => p.scrollWidth <= p.clientWidth")
+        assert await plot.evaluate("p => p.scrollWidth > p.clientWidth && p.scrollLeft > 0")
+        assert (await plot.locator("rect").first.bounding_box())["width"] > 8
+        await playwright.expect(panel.locator(".headline")).to_have_text("196.8 kWh · Partial")
+    await choose_date(nav, "2026-11-21")
+    await playwright.expect(bars.nth(20 * 48 + 24)).to_be_in_viewport()
+    await bars.nth(20 * 48 + 24).tap()
+    await playwright.expect(detail.locator("h2")).to_contain_text("Nov 21, 2026 · 12:00")
+    await playwright.expect(detail.locator("strong")).to_have_text("0.05 kWh · Partial")
+    await playwright.expect(detail.locator("li span:last-child")).to_have_text(
+        ["0.05 kWh", "No data"]
+    )
+    await detail.get_by_role("button", name="Close").click()
+    database.lookup.assert_not_awaited()
+    await panel.get_by_role("button", name="Refresh").click()
+    await playwright.expect(group).to_be_enabled()
+    assert database.lookup.await_count == 30
+
+
+async def test_calendar_edges_for_week_and_month(sidebar):
+    page, _, _, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    nav = panel.get_by_role("navigation")
+    groups = panel.locator(".chart-plot svg > g")
+    await choose_period(nav, "week")
+    await playwright.expect(groups).to_have_count(7)
+    await playwright.expect(groups.nth(2)).to_have_attribute(
+        "aria-label", re.compile("Open interval$")
+    )
+    assert await groups.nth(2).get_attribute("role") == "group"
+    await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-17T22:35:00+00:00"))
+    await choose_date(nav, "2026-11-18")
+    await playwright.expect(groups.nth(2)).to_have_attribute("role", "button")
+    await playwright.expect(groups.nth(2)).to_have_attribute("aria-label", re.compile("Partial$"))
+    await groups.nth(2).click()
+    detail = panel.get_by_role("dialog", name="Grid usage details")
+    await playwright.expect(detail.get_by_role("button", name="Next reading")).to_be_disabled()
+    await page.keyboard.press("Escape")
+    await choose_date(nav, "2024-03-01")
+    await playwright.expect(groups.nth(3)).to_have_attribute(
+        "aria-label", re.compile("Feb 29, 2024")
+    )
+    await groups.nth(3).click()
+    await detail.get_by_role("button", name="Open day").click()
+    await playwright.expect(nav.get_by_label("Date", exact=True)).to_have_value("2024-02-29")
+    await choose_period(nav, "month")
+    await playwright.expect(groups).to_have_count(29)
+    await playwright.expect(panel.locator(".headline")).to_have_text("208.8 kWh")

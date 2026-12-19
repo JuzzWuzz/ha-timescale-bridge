@@ -154,6 +154,7 @@ footer {
   .date-title { font-size: var(--ha-font-size-m, 16px); }
 }
 .card {
+  min-width: 0;
   background: var(--ha-card-background, var(--card-background-color, white));
   border: 1px solid var(--ha-card-border-color, var(--divider-color, #ddd));
   border-radius: var(--ha-card-border-radius, 12px);
@@ -249,6 +250,56 @@ svg text {
   border-radius: 2px;
   margin-inline-end: 6px;
 }
+.chart-axis { display: none; }
+.chart-frame.multi {
+  display: flex;
+  margin-top: 1rem;
+  direction: ltr;
+}
+.multi .chart-axis {
+  display: grid;
+  position: relative;
+  padding-right: 8px;
+  color: var(--secondary-text-color, #666);
+  font-size: 12px;
+  text-align: right;
+}
+.chart-axis span {
+  grid-area: 1 / 1;
+  position: relative;
+  height: fit-content;
+  transform: translateY(-50%);
+}
+.multi .chart-plot {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.multi svg { margin: 0; height: 240px; }
+.multi svg text { font-size: 12px; }
+.multi g[role="button"] { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.multi g:hover path, .multi g:active path, .multi g:focus-visible path {
+  fill: var(--primary-color, #0277bd);
+  fill-opacity: 0.14;
+}
+.reading-detail .card-head { flex-wrap: nowrap; }
+.reading-detail h2 { text-align: center; font-size: 1rem; }
+.reading-detail button { min-width: 44px; min-height: 44px; }
+.reading-detail .card-head button { font-size: 20px; }
+.reading-detail strong { display: block; font-size: 1.4rem; margin-top: 1rem; }
+.card .reading-detail ul { display: grid; margin-block: 1rem; }
+.reading-detail li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 4px;
+}
+.reading-detail li span:last-child { text-align: end; }
+.reading-detail .calendar-actions button:last-child {
+  background: var(--primary-color);
+  color: var(--text-primary-color, white);
+}
 table {
   width: 100%;
   border-collapse: collapse;
@@ -294,6 +345,7 @@ small {
   }
 }
 
+.reading-detail,
 .energy-calendar {
   position: fixed;
   inset: 0;
@@ -310,7 +362,7 @@ small {
   box-shadow: var(--ha-box-shadow-l, 0 4px 16px #0004);
 }
 .energy-calendar:not([open]) { display: none; }
-.energy-calendar::backdrop { background: rgb(0 0 0 / 35%); }
+.reading-detail::backdrop, .energy-calendar::backdrop { background: rgb(0 0 0 / 35%); }
 .calendar-heading, .calendar-actions, .energy-calendar form {
   display: flex;
   align-items: center;
