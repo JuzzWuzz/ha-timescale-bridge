@@ -879,9 +879,13 @@ async def test_month_batches_meter_groups_and_stops_at_closed_boundary(sidebar, 
     page, _, _, _ = sidebar
     panel = page.locator("timescale-energy-panel")
     nav = panel.get_by_role("navigation")
+    # Finish the initial midnight view before changing the clock. Otherwise its
+    # Day query can overlap the explicit refresh and inflate the Month count.
+    await playwright.expect(panel.locator(".headline")).to_have_text("No data")
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-18T12:35:00+02:00"))
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(panel.locator(".headline")).to_have_text("2.4 kWh · Partial")
+    await playwright.expect(panel.get_by_label("Group by")).to_be_enabled()
     database.lookup.reset_mock()
     database.points.reset_mock()
     await choose_period(nav, "month")
