@@ -10,7 +10,8 @@ Confirm actual definitions, Toolkit access and SELECT grants before installation
 
 Bucket alignment uses `Africa/Johannesburg` as a system-specific query contract, independent of
 browser timezone. The default interval/source policy is described in [the API](api.md). Weekly
-queries require an explicit hourly/daily choice. Unaligned rollup ranges are rejected.
+queries require an explicit half-hourly, hourly or daily resolution. Unaligned rollup ranges
+are rejected.
 Rollups return stored values; raw gauges use arithmetic mean, and raw energy uses Toolkit counter
 deltas within each bucket. Fewer than two raw energy observations return null/partial.
 Missing buckets are null, observed zeros stay zero, and row presence never establishes completeness.
@@ -23,6 +24,17 @@ boundary readings and deliberately sparse samples. Legacy bucket delta sums are 
 exact-boundary differences are 10 and 3. These figures demonstrate boundary/gap effects; they are
 not production measurements or a general energy-total algorithm. Counter resets, missing boundary
 samples and interpolation policy require separate validation.
+
+## Sidebar batching checks
+
+The contract test compares a seven-day half-hour response with seven consecutive Day
+responses, including every timestamp, value and coverage field. The HA sidebar tests
+check five history requests for a closed November with four meters. For an in-progress
+month they check nine meters across two series batches and a final window ending at
+the last closed half hour. The requests stay sequential.
+
+Batching reduces the number of round trips. It still reads the same number of half-hour
+slots. Actual load times depend on the replica, network and number of meters.
 
 ## Automated checks
 

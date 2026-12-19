@@ -23,7 +23,11 @@ def db():
     return Database(pool), connection
 
 
-async def test_readonly_and_bound_values(db, message):
+@pytest.mark.parametrize(
+    "window", [{}, {"preset": "week", "resolution": "30m", "end": "2026-11-28T22:00:00Z"}]
+)
+async def test_readonly_and_bound_values(db, message, window):
+    message.update(window)
     database, conn = db
     await database.points(Query.parse(message), {"id": 1, "metric": "energy"})
     conn.transaction.assert_called_once_with(readonly=True)

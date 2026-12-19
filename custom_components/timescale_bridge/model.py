@@ -94,8 +94,8 @@ class Query:
             resolution = f"{RAW_MINUTES[preset]}m"
         elif preset == "week":
             resolution = message.get("resolution")
-            if resolution not in ("1h", "1d"):
-                invalid("Week requires explicit resolution 1h or 1d pending live verification.")
+            if resolution not in ("30m", "1h", "1d"):
+                invalid("Week requires explicit resolution 30m, 1h or 1d.")
         else:
             resolution = {"day": "30m", "month": "1d", "year": "1mo"}[preset]
         if "resolution" in message and message["resolution"] != resolution:

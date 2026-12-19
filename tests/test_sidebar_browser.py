@@ -839,7 +839,7 @@ async def test_week_month_inspection_and_drilldown(sidebar, database):
     database.lookup.assert_not_awaited()
     await panel.get_by_role("button", name="Refresh").click()
     await playwright.expect(group).to_be_enabled()
-    assert database.lookup.await_count == 30
+    assert database.lookup.await_count == 5
 
 
 async def test_calendar_edges_for_week_and_month(sidebar):
@@ -871,3 +871,34 @@ async def test_calendar_edges_for_week_and_month(sidebar):
     await choose_period(nav, "month")
     await playwright.expect(groups).to_have_count(29)
     await playwright.expect(panel.locator(".headline")).to_have_text("208.8 kWh")
+
+
+@pytest.mark.parametrize("sidebar", [5], indirect=True)
+async def test_month_batches_meter_groups_and_stops_at_closed_boundary(sidebar, database):
+    """Nine meters require two batches per window, even for a partly elapsed month."""
+    page, _, _, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    nav = panel.get_by_role("navigation")
+    await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-18T12:35:00+02:00"))
+    await panel.get_by_role("button", name="Refresh").click()
+    await playwright.expect(panel.locator(".headline")).to_have_text("2.4 kWh · Partial")
+    database.lookup.reset_mock()
+    database.points.reset_mock()
+    await choose_period(nav, "month")
+    await playwright.expect(panel.locator(".headline")).to_have_text("124.8 kWh · Partial")
+    assert database.lookup.await_count == 6
+    assert database.points.await_count == 27
+    edges = [datetime.fromisoformat(f"2026-11-{day:02d}T00:00:00+02:00") for day in (1, 8, 15)] + [
+        datetime.fromisoformat("2026-11-18T12:30:00+02:00")
+    ]
+    for i, call in enumerate(database.points.await_args_list):
+        query, meter = call.args
+        assert query.resolution == "30m"
+        assert (query.start, query.end) == (edges[i // 9], edges[i // 9 + 1])
+        assert len(query.ids) == (8 if i % 9 < 8 else 1)
+        assert meter["id"] in query.ids
+    readings = await panel.evaluate("p => p.data.tree.meters.map(m => m.values.length)")
+    assert readings == [17 * 48 + 25] * 9
+    await playwright.expect(panel.locator(".chart-plot svg > g").nth(18)).to_have_attribute(
+        "aria-label", re.compile("Open interval$")
+    )

@@ -103,11 +103,12 @@ function closedBoundary(range) {
 }
 
 async function readEnergy(hass, meters, range, current) {
-  // Daily chunks preserve the bridge's historical delta semantics at every display scale.
-  // Request batches sequentially to respect both the 8-series and active-request limits.
+  // Keep Day's 30-minute deltas at every scale. Bound each sequential read to
+  // 336 buckets per meter and eight meters, including the final short window.
   const closedEnd = closedBoundary(range);
-  for (let start = range.start; start < closedEnd; start += DAY) {
-    const end = Math.min(start + DAY, closedEnd);
+  const chunk = 7 * DAY;
+  for (let start = range.start; start < closedEnd; start += chunk) {
+    const end = Math.min(start + chunk, closedEnd);
     const length = (end - start) / HALF_HOUR;
     for (let i = 0; i < meters.length; i += 8) {
       if (!current()) return;
@@ -115,7 +116,8 @@ async function readEnergy(hass, meters, range, current) {
       const data = await hass.callWS({
         type: "timescale_bridge/query",
         series_ids: batch.map((m) => m.id),
-        preset: "day",
+        preset: end - start <= DAY ? "day" : "week",
+        resolution: "30m",
         start: new Date(start).toISOString(),
         end: new Date(end).toISOString(),
       });

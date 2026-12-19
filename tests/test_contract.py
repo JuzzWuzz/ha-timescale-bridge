@@ -69,6 +69,10 @@ async def test_missing_counter_value_is_partial(bridge, database, message):
         {"end": "2026-11-24T22:00:00Z"},
         {"start": "2026-11-21T22:01:00Z"},
         {"preset": "week"},
+        {"preset": "week", "resolution": "5m"},
+        {"preset": "week", "resolution": "30m", "end": "2026-11-28T22:30:00Z"},
+        {"preset": "week", "resolution": "30m", "end": "2026-11-28T21:59:00Z"},
+        {"preset": "month", "resolution": "30m"},
         {"resolution": "1d"},
         {"preset": "arbitrary_sql"},
     ],
@@ -188,3 +192,41 @@ async def test_invalid_catalog_limits(bridge, database, fields):
     with pytest.raises(BridgeError):
         await bridge.request({"type": "timescale_bridge/catalog", **fields})
     database.catalog.assert_not_awaited()
+
+
+async def test_week_half_hours_match_seven_day_queries(bridge, database, message):
+    """Every timestamp, delta and coverage flag survives batching, including gaps."""
+    start = instant(message["start"])
+    now = start + timedelta(days=6, hours=23, minutes=50)
+
+    async def points(query, meter):
+        rows = []
+        for t in query.buckets():
+            slot = (t - start) // timedelta(minutes=30)
+            if 43 <= slot < 58 or (meter["id"] == 2 and slot == 96):
+                continue
+            value = None if slot == 120 else slot % 17 * meter["id"]
+            rows.append({"bucket_start": t, "value": value, "count": 0 if slot == 145 else 5})
+        return rows
+
+    database.points.side_effect = points
+    week = await bridge.request(
+        {**message, "preset": "week", "resolution": "30m", "end": "2026-11-28T22:00:00Z"},
+        now=now,
+    )
+    assert week["resolution"] == "30m"
+    assert week["energy_semantics"] == "legacy_bucket_delta"
+    assert week["source"] == "rollup"
+    daily = []
+    for i in range(7):
+        day = start + timedelta(days=i)
+        daily.append(
+            await bridge.request(
+                {**message, "start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat()},
+                now=now,
+            )
+        )
+    for index, series in enumerate(week["series"]):
+        for key in ("points", "coverage"):
+            assert len(series[key]) == 336
+            assert series[key] == [item for day in daily for item in day["series"][index][key]]

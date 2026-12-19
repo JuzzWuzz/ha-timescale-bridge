@@ -40,9 +40,14 @@ fail the entire request; no silent omission or fallback.
 | `6h` | 6 hours | 5-minute raw buckets |
 | `12h` | 12 hours | 15-minute raw buckets |
 | `day` | 24 hours | `cagg_metrics_thirty_mins` |
-| `week` | 7 days | Require `resolution: "1h"` or `"1d"`; hourly/daily view |
+| `week` | 7 days | Explicit `resolution` of `"30m"`, `"1h"` or `"1d"` selects the corresponding rollup |
 | `month` | 31 days | `cagg_metrics_daily` |
 | `year` | 366 days | `cagg_metrics_monthly` |
+
+The Timescale Energy sidebar reads Week and Month in consecutive windows of up to
+seven days at `30m` resolution, with up to eight series per request. This reads the
+same `cagg_metrics_thirty_mins` values as Day. A full 31-day month takes five history
+requests per series batch. The separate `month` API preset still uses daily rollups.
 
 For other presets, optional `resolution` must match the fixed selection (`1m`, `2m`, `5m`, `15m`,
 `30m`, `1d`, `1mo`). The week metric mapping is deliberately not guessed. A future verified
