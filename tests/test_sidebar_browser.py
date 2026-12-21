@@ -205,7 +205,11 @@ async def test_electricity_sidebar(sidebar, hass, database):
     assert await panel.locator(".chart-plot svg rect").count() == 0
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-17T22:35:00+00:00"))
     await panel.get_by_role("button", name="Refresh").click()
-    await playwright.expect(panel.locator(".headline")).to_contain_text("0.15 kWh")
+    await playwright.expect(panel.locator(".headline")).to_have_text("0.15 kWh")
+    await playwright.expect(panel.locator(".chart-plot svg > g").first).to_have_attribute(
+        "aria-label", re.compile(r"0\.15 kWh$")
+    )
+    await playwright.expect(panel.locator(".meter-breakdown")).not_to_contain_text("Partial")
     await pick_option(panel.locator(".card-head ha-select"), "1")
     assert await panel.locator(".chart-plot svg rect").count() == 2
 
@@ -579,7 +583,7 @@ async def test_configure_meter_hierarchy(sidebar, sample):
     await playwright.expect(opener).to_be_focused()
     await playwright.expect(
         panel.get_by_role("rowheader", name="Supply Under Grid B", exact=True)
-    ).to_contain_text("Under Grid B")
+    ).to_have_text("Supply")
     await playwright.expect(panel.locator(".card-head ha-select")).to_have_js_property("value", "1")
     await playwright.expect(panel.locator(".date-picker")).to_have_attribute(
         "data-day", "2026-11-16"
@@ -905,7 +909,11 @@ async def test_calendar_edges_for_week_and_month(sidebar):
     await page.clock.set_fixed_time(datetime.fromisoformat("2026-11-17T22:35:00+00:00"))
     await choose_date(nav, "2026-11-18")
     await playwright.expect(groups.nth(2)).to_have_attribute("role", "button")
-    await playwright.expect(groups.nth(2)).to_have_attribute("aria-label", re.compile("Partial$"))
+    await playwright.expect(groups.nth(2)).to_have_attribute(
+        "aria-label", re.compile(r"0\.15 kWh$")
+    )
+    await playwright.expect(panel.locator(".headline")).to_have_text("14.55 kWh")
+    await playwright.expect(groups.nth(2).locator("text")).to_have_count(0)
     await groups.nth(2).click()
     detail = panel.locator("ha-dialog.reading-detail")
     await playwright.expect(detail.get_by_role("button", name="Next reading")).to_be_disabled()
@@ -1040,3 +1048,77 @@ async def test_native_period_controls_on_fresh_load(sidebar):
     await playwright.expect(nav.locator(".date-picker")).to_have_attribute("data-day", "2026-11-17")
     await nav.get_by_role("button", name="Next period").tap()
     await playwright.expect(nav.locator(".date-picker")).to_have_attribute("data-day", "2026-11-18")
+
+
+@pytest.mark.parametrize("sidebar", [2], indirect=True)
+async def test_compact_meter_tree_and_elapsed_coverage(sidebar, database):
+    page, _, _, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    nav = panel.get_by_role("navigation")
+    total = panel.locator(".headline")
+    table = panel.locator(".meter-breakdown")
+    groups = panel.locator(".chart-plot svg > g")
+    await playwright.expect(total).to_have_text("No data")
+    await page.clock.set_fixed_time(datetime.fromisoformat("2026-12-10T10:42:00+02:00"))
+    refresh = panel.get_by_role("button", name="Refresh")
+    await refresh.click()
+    await playwright.expect(total).to_have_text("3.15 kWh")
+    await playwright.expect(panel.get_by_text("Partial", exact=False)).to_have_count(0)
+    await playwright.expect(groups.nth(10)).to_have_attribute(
+        "aria-label", re.compile(r"0\.15 kWh$")
+    )
+    await playwright.expect(groups.nth(11)).to_have_attribute(
+        "aria-label", re.compile("Open interval$")
+    )
+    await playwright.expect(groups.nth(11).locator("rect, text")).to_have_count(0)
+    await playwright.expect(table.locator("tbody th")).to_have_text(
+        ["Grid B", "Grid A", "Branch", "Leaf", "Fixture load 10", "Fixture load 11"]
+    )
+    await playwright.expect(table.locator("small")).to_have_count(0)
+    await playwright.expect(table.locator("ha-icon.grid-feed-icon")).to_have_count(2)
+    leaf = table.get_by_role("rowheader", name="Leaf Under Branch", exact=True)
+    await playwright.expect(leaf.locator(".meter-guide")).to_have_count(2)
+    await playwright.expect(leaf.locator(".elbow.end")).to_have_count(1)
+    await playwright.expect(table.locator("tbody th").last.locator(".elbow.end")).to_have_count(1)
+    await playwright.expect(table.locator("tbody th").nth(2).locator(".end")).to_have_count(0)
+    shots = os.getenv("ENERGY_TREE_SCREENSHOTS")
+    if shots:
+        await table.screenshot(path=shots + "/desktop.png")
+    assert (await leaf.bounding_box())["height"] < 40
+
+    # One closed half hour is absent on just one feed. Keep the other feed,
+    # and exclude that interval from residuals that require the missing feed.
+    original = database.points.side_effect
+    gap = datetime.fromisoformat("2026-12-10T09:00:00+02:00")
+
+    async def missed_reading(query, series):
+        rows = await original(query, series)
+        if series["id"] == 1:
+            return [row for row in rows if row["bucket_start"] != gap]
+        return rows
+
+    await choose_period(nav, "month")
+    await playwright.expect(total).to_have_text("67.95 kWh")
+    await playwright.expect(groups.nth(9)).to_have_attribute(
+        "aria-label", re.compile(r"3\.15 kWh$")
+    )
+    await playwright.expect(groups.nth(9).locator("text")).to_have_count(0)
+    database.points.side_effect = missed_reading
+    await refresh.click()
+    await playwright.expect(total).to_have_text("67.85 kWh · Partial")
+    await playwright.expect(groups.nth(9).locator("text")).to_have_text("*")
+    await choose_period(nav, "day")
+    await playwright.expect(total).to_have_text("3.05 kWh · Partial")
+    await playwright.expect(groups.nth(9).locator("text")).to_have_text("*")
+    await playwright.expect(table.locator("tbody tr").nth(1).locator("td")).to_have_text(
+        ["2 kWh · Partial", "0.8 kWh · Partial"]
+    )
+    await playwright.expect(table.locator("tbody tr").first.locator("td")).to_have_text(
+        ["1.05 kWh", "1.05 kWh"]
+    )
+    await page.emulate_media(color_scheme="dark")
+    await page.set_viewport_size({"width": 320, "height": 740})
+    assert await panel.evaluate("p => p.scrollWidth <= p.clientWidth")
+    assert await table.evaluate("t => t.scrollWidth <= t.clientWidth")
+    if shots:
+        await table.screenshot(path=shots + "/mobile.png")

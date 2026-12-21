@@ -86,11 +86,15 @@ function meterTree(response) {
     else throw new Error("A configured meter is missing its upstream meter.");
   }
   const rows = [];
-  const visit = (meter, depth) => {
-    rows.push({ meter, depth });
-    for (const child of meter.children) visit(child, depth + 1);
+  // One flag per ancestor column. Continue its line through this subtree
+  // only when a sibling still follows at that level.
+  const visit = (meter, branches) => {
+    rows.push({ meter, branches, parentLabel: byId.get(meter.parent)?.label });
+    meter.children.forEach((child, i) =>
+      visit(child, [...branches, i < meter.children.length - 1]),
+    );
   };
-  for (const root of roots) visit(root, 0);
+  for (const root of roots) visit(root, []);
   if (rows.length !== byId.size)
     throw new Error("The configured meters contain a circular connection.");
   return { roots, rows, meters: [...byId.values()] };
@@ -158,7 +162,11 @@ async function readEnergy(hass, meters, range, current) {
   return closedEnd;
 }
 
-// Completeness is relative to the full calendar window, including open slots.
+// Only closed slots are due. A missing closed reading still counts against coverage.
+function closedSlots(start, end, closedEnd) {
+  return Math.max(0, Math.min(end, closedEnd) - start) / HALF_HOUR;
+}
+
 function subtotal(readings, expected = readings.length) {
   let wh = null;
   let complete = readings.length === expected && expected > 0;
@@ -489,34 +497,49 @@ class TimescaleEnergyPanel extends HTMLElement {
       element("div", bounds + " · " + ZONE, "dates"),
       element("h2", "Electricity usage"),
     );
-    const expected = (range.end - range.start) / HALF_HOUR;
+    const expected = closedSlots(range.start, range.end, closedEnd);
     const amount = subtotal(tree.roots.map((m) => subtotal(m.values, expected)));
     summary.append(element("strong", displayEnergy(amount), "headline"));
     const sources = element("ha-card", undefined, "card");
     sources.append(element("h2", "Meter breakdown"));
     const feedResidual = subtotal(tree.roots.map((m) => residual(m, expected)));
     sources.append(element("p", "Untracked at grid feeds: " + displayEnergy(feedResidual)));
-    const table = element("table");
+    const table = element("table", undefined, "meter-breakdown");
+    const levels = tree.rows.reduce((max, row) => Math.max(max, row.branches.length), 1);
+    table.style.setProperty("--meter-levels", levels);
     const head = table.createTHead().insertRow();
     for (const name of ["Meter", "Usage", "Untracked"]) head.append(element("th", name));
     const body = table.createTBody();
     let mismatch = false;
-    for (const { meter, depth } of tree.rows) {
+    for (const { meter, branches, parentLabel } of tree.rows) {
       const row = body.insertRow();
-      const name = element("th", meter.label);
+      const name = element("th", undefined, "meter-label");
       name.scope = "row";
-      name.style.paddingInlineStart = 0.45 + depth * 0.85 + "rem";
-      name.append(
-        element(
-          "small",
-          depth ? "Under " + tree.meters.find((m) => m.id === meter.parent).label : "Grid feed",
-        ),
-      );
+      name.setAttribute("aria-label", meter.label + (parentLabel ? " Under " + parentLabel : " Grid feed"));
+      if (branches.length) {
+        name.style.setProperty("--meter-depth", branches.length);
+        branches.forEach((continues, column) => {
+          const elbow = column === branches.length - 1;
+          if (!continues && !elbow) return;
+          const guide = element("span", undefined, "meter-guide");
+          guide.style.setProperty("--guide-column", column);
+          if (elbow) guide.classList.add("elbow");
+          if (!continues) guide.classList.add("end");
+          guide.setAttribute("aria-hidden", "true");
+          name.append(guide);
+        });
+      } else {
+        const icon = element("ha-icon", undefined, "grid-feed-icon");
+        icon.icon = "mdi:transmission-tower";
+        icon.setAttribute("aria-hidden", "true");
+        name.append(icon);
+      }
+      name.append(element("span", meter.label));
       const remainder = residual(meter, expected);
       row.append(
         name,
         element("td", displayEnergy(subtotal(meter.values, expected))),
-        element("td", meter.children.length || !depth ? displayEnergy(remainder) : "—"),
+        element("td", meter.children.length || !branches.length ? displayEnergy(remainder) : "—"),
       );
       if (remainder.over) {
         row.className = "warning";
@@ -632,9 +655,10 @@ function usageChart(roots, range, size, closedEnd, view) {
   const step = size * HALF_HOUR;
   let peak = 0;
   for (let time = range.start, i = 0; time < range.end; time += step, i += size) {
+    const expected = closedSlots(time, time + step, closedEnd);
     const values = roots.map((meter) => {
-      const readings = meter.values.slice(i, i + size);
-      return subtotal(readings.map((r) => (r && r.wh < 0 ? null : r)), size);
+      const readings = meter.values.slice(i, i + expected);
+      return subtotal(readings.map((r) => (r && r.wh < 0 ? null : r)), expected);
     });
     const sum = subtotal(values);
     if (sum.wh !== null) peak = Math.max(peak, sum.wh);
