@@ -5,6 +5,7 @@ from datetime import timedelta
 
 import asyncpg
 
+from .energy import SCHEMA_SQL, energy_query
 from .model import MAX_POINTS, RAW_MINUTES, VIEWS, BridgeError
 
 CATALOG_SQL = """
@@ -56,7 +57,7 @@ class Database:
             raise
         return db
 
-    async def fetch(self, sql, *args):
+    async def fetch(self, sql, *args, energy=None):
         try:
             async with asyncio.timeout(15):
                 async with self.pool.acquire(timeout=5) as conn:
@@ -64,6 +65,14 @@ class Database:
                         # Fail closed if the replica is promoted or the host points at a primary.
                         if not await conn.fetchval("SELECT pg_is_in_recovery()"):
                             raise BridgeError("replica_required", "The target is not a replica.")
+                        if energy is not None:
+                            schema = await conn.fetchval(SCHEMA_SQL, list(VIEWS.values()))
+                            if schema == "lean":
+                                sql, args = energy_query(energy, args[0])
+                            elif schema != "legacy":
+                                raise BridgeError(
+                                    "invalid_data", "Inconsistent energy summary schema."
+                                )
                         return await conn.fetch(sql, *args)
         except (TimeoutError, OSError, asyncpg.PostgresError, asyncpg.InterfaceError):
             raise BridgeError("replica_unavailable", "Replica read failed or timed out.") from None
@@ -75,12 +84,13 @@ class Database:
         return await self.fetch(LOOKUP_SQL, list(ids))
 
     async def points(self, query, series):
+        energy = query if series["metric"] == "energy" else None
         if query.preset in RAW_MINUTES:
             return await self.fetch(
                 RAW_SQL.format(
                     aggregate=(
                         "CASE WHEN count(*) > 1 THEN delta(counter_agg(time, value)) ELSE NULL END"
-                        if series["metric"] == "energy"
+                        if energy
                         else "avg(value)"
                     )
                 ),
@@ -89,6 +99,7 @@ class Database:
                 query.end,
                 timedelta(minutes=RAW_MINUTES[query.preset]),
                 MAX_POINTS + 1,
+                energy=energy,
             )
         # Identifiers come exclusively from this internal allowlist, never from a request.
         view = VIEWS[query.resolution]
@@ -100,6 +111,7 @@ class Database:
             query.start,
             query.end,
             MAX_POINTS + 1,
+            energy=energy,
         )
 
     async def close(self):

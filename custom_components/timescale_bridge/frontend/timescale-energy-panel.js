@@ -77,7 +77,7 @@ function meterTree(response) {
     ) {
       throw new Error("Check the configured meter IDs and names in Timescale Bridge.");
     }
-    byId.set(id, { id, label, parent, children: [], values: [] });
+    byId.set(id, { id, label, parent, children: [], values: [], held: null, reset: false, suspect: false });
   }
   const roots = [];
   for (const meter of byId.values()) {
@@ -112,6 +112,7 @@ async function readEnergy(hass, meters, range, current) {
   // 336 buckets per meter and eight meters, including the final short window.
   const closedEnd = closedBoundary(range);
   const chunk = 7 * DAY;
+  let semantics;
   for (let start = range.start; start < closedEnd; start += chunk) {
     const end = Math.min(start + chunk, closedEnd);
     const length = (end - start) / HALF_HOUR;
@@ -137,15 +138,28 @@ async function readEnergy(hass, meters, range, current) {
       ) {
         throw new Error("The bridge returned an unexpected time window or resolution.");
       }
+      semantics ??= data.energy_semantics;
+      if (semantics !== data.energy_semantics)
+        throw new Error("Energy data changed format. Refresh to reload this period.");
       for (const meter of batch) {
         const series = data.series.find((row) => row.id === meter.id);
         if (series?.points?.length !== length || series?.coverage?.length !== length) {
           throw new Error("The bridge returned a different set of meter readings.");
         }
+        if (semantics === "energy_read") {
+          // An interval belongs to the batch receiving its later reading. Only
+          // include a seam gap if both endpoints are inside the displayed range.
+          const { unallocated_wh: held, leading_gap: gap } = series.energy;
+          if (held !== null) meter.held = (meter.held ?? 0) + held;
+          if (gap && Date.parse(gap.from) >= range.start)
+            meter.held = (meter.held ?? 0) + gap.wh;
+        }
         series.points.forEach(([time, value], j) => {
           if (time !== start + j * HALF_HOUR)
             throw new Error("The meter readings are out of alignment.");
           const coverage = series.coverage[j];
+          if (coverage?.reset) meter.reset = true;
+          if (coverage?.suspect_drop) meter.suspect = true;
           meter.values.push(
             ["observed", "partial"].includes(coverage?.state) &&
               coverage.sample_count > 0 &&
@@ -175,6 +189,13 @@ function subtotal(readings, expected = readings.length) {
     if (!reading?.complete) complete = false;
   }
   return { wh, complete };
+}
+
+// Never put an outage amount into a bar or use it to infer downstream usage.
+function meterTotal(meter, expected) {
+  const result = subtotal(meter.values, expected);
+  if (meter.held === null) return result;
+  return { wh: (result.wh ?? 0) + meter.held, complete: false };
 }
 
 function residual(meter, expected) {
@@ -498,7 +519,7 @@ class TimescaleEnergyPanel extends HTMLElement {
       element("h2", "Electricity usage"),
     );
     const expected = closedSlots(range.start, range.end, closedEnd);
-    const amount = subtotal(tree.roots.map((m) => subtotal(m.values, expected)));
+    const amount = subtotal(tree.roots.map((m) => meterTotal(m, expected)));
     summary.append(element("strong", displayEnergy(amount), "headline"));
     const sources = element("ha-card", undefined, "card");
     sources.append(element("h2", "Meter breakdown"));
@@ -536,9 +557,19 @@ class TimescaleEnergyPanel extends HTMLElement {
       }
       name.append(element("span", meter.label));
       const remainder = residual(meter, expected);
+      const usage = element("td", displayEnergy(meterTotal(meter, expected)));
+      const notes = [];
+      if (meter.held !== null)
+        notes.push(formatNumber.format(meter.held / 1000) + " kWh unallocated");
+      if (meter.reset) notes.push("Reset · lower bound");
+      if (meter.suspect) notes.push("Uncertain counter drop");
+      if (notes.length) {
+        usage.title = notes.join(" · ");
+        usage.setAttribute("aria-label", usage.textContent + " · " + usage.title);
+      }
       row.append(
         name,
-        element("td", displayEnergy(subtotal(meter.values, expected))),
+        usage,
         element("td", meter.children.length || !branches.length ? displayEnergy(remainder) : "—"),
       );
       if (remainder.over) {
@@ -550,6 +581,15 @@ class TimescaleEnergyPanel extends HTMLElement {
       table,
       element("p", "Untracked uses intervals with complete readings for the meter and every direct downstream meter."),
     );
+    const held = tree.roots.filter(m => m.held !== null);
+    if (held.length) {
+      const kwh = formatNumber.format(held.reduce((sum, m) => sum + m.held, 0) / 1000);
+      sources.append(element("p", "Included in grid total · " + kwh + " kWh unallocated during gaps"));
+    }
+    if (tree.meters.some(m => m.reset))
+      sources.append(element("p", "Counter reset · affected readings are lower bounds.", "warning"));
+    if (tree.meters.some(m => m.suspect))
+      sources.append(element("p", "Unconfirmed counter drop · affected readings are uncertain.", "warning"));
     if (mismatch)
       sources.append(
         element("p", "Downstream usage exceeds its parent in one or more intervals.", "warning"),

@@ -37,7 +37,7 @@ def docker(*args):
 class CaptureQuery(Database):
     """Capture production SQL/args; don't bypass the production replica guard."""
 
-    async def fetch(self, sql, *args):
+    async def fetch(self, sql, *args, energy=None):
         return sql, args
 
 

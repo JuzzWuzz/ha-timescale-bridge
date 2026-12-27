@@ -230,3 +230,46 @@ async def test_week_half_hours_match_seven_day_queries(bridge, database, message
         for key in ("points", "coverage"):
             assert len(series[key]) == 336
             assert series[key] == [item for day in daily for item in day["series"][index][key]]
+
+
+async def test_lean_report_separates_gap_and_coverage(bridge, database, message):
+    start = instant(message["start"])
+
+    def point(i, value, **flags):
+        row = dict(
+            bucket_start=start + timedelta(minutes=30 * i),
+            count=3,
+            value=value,
+            supported=True,
+            reset=False,
+            suspect_drop=False,
+            gap=False,
+            unallocated=None,
+            prior_time=None,
+            prior_wh=None,
+        )
+        return {**row, **flags}
+
+    database.points.side_effect = None
+    database.points.return_value = [
+        point(0, 30, gap=True),
+        point(1, 15, reset=True, gap=True, unallocated=60),
+        point(2, 0),
+        point(3, None, suspect_drop=True),
+        point(4, None, count=None),
+        point(5, 1, supported=False),
+    ]
+    message.update(series_ids=[1], end=(start + timedelta(hours=3)).isoformat())
+    result = await bridge.request(message, now=start + timedelta(days=1))
+    assert result["energy_semantics"] == "energy_read"
+    row = result["series"][0]
+    assert row["energy"] == dict(observed_wh=106, unallocated_wh=60, leading_gap=None, partial=True)
+    assert [v for _, v in row["points"]] == [30, 15, 0, None, None, 1]
+    assert [c["state"] for c in row["coverage"]] == [
+        "partial",
+        "partial",
+        "observed",
+        "partial",
+        "missing",
+        "partial",
+    ]

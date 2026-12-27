@@ -46,7 +46,7 @@ fail the entire request; no silent omission or fallback.
 
 The Timescale Energy sidebar reads Week and Month in consecutive windows of up to
 seven days at `30m` resolution, with up to eight series per request. This reads the
-same `cagg_metrics_thirty_mins` values as Day. A full 31-day month takes five history
+same `cagg_metrics_thirty_mins` source as Day. A full 31-day month takes five history
 requests per series batch. The separate `month` API preset still uses daily rollups.
 
 For other presets, optional `resolution` must match the fixed selection (`1m`, `2m`, `5m`, `15m`,
@@ -66,7 +66,7 @@ produce the same result. Calendar conversion in real browsers remains an adapter
 Result fields:
 
 - `api_version`, normalized UTC `start`/`end`, `timezone`, `resolution`, `source` (`raw`/`rollup`).
-- `energy_semantics: "legacy_bucket_delta"`; no whole-window energy total is calculated.
+- `energy_semantics` is `legacy_bucket_delta` for legacy reads or `energy_read` when a lean energy series is present.
 - `completeness: "unknown"`: row presence does not establish completeness or replica freshness.
 - `series`: catalog fields plus `points` and matching `coverage` arrays.
 - `points`: ordered `[epoch_ms, value_or_null]` pairs, timestamped at bucket start. Raw edge buckets
@@ -82,9 +82,42 @@ Coverage states:
 | `observed` | Closed whole bucket has a value; **not proof of full sampling coverage** |
 
 A numeric zero stays zero. Missing buckets are explicitly emitted as nulls. `live` means the bucket
-ends after the server's current time; it does not certify real-time aggregate freshness. The server
-cannot detect gaps within an observed bucket without expected sampling cadence and watermark
-information. Never label `observed` as “complete” or sum nulls as zero in the adapter.
+ends after the server's current time; it does not certify real-time aggregate freshness. Legacy reads cannot detect gaps inside a bucket. Never label `observed` as “complete” or sum nulls as zero in the adapter.
+
+## Energy on the lean schema
+
+For energy only, `public.energy_read` interprets the ordered register history. A single call
+per series reads retained full months before the start, followed by remaining whole days,
+hours and half hours, the requested buckets, and successor support. This assumes the canonical
+aggregates have been refreshed and cover retained history. There is no cached baseline.
+The raw presets read from the containing half hour to the end of the half hour containing
+the exclusive end. They build summaries split at the precise request edges and each chart
+boundary. Where a stored half hour has more samples than remain in raw storage, it supplies
+context only. Its finer points are unavailable. Aligned rollup reads require no raw samples.
+
+For these series `points` contain **allocated Wh only**. The later observation owns each
+short interval, including one ending at midnight. The first reading establishes a baseline.
+A measured zero stays numeric. A lone unsupported reading or a suspect drop alone has no
+measured interval amount. Coverage adds booleans `gap`, `reset` and `suspect_drop`.
+A gap longer than 15 minutes affects every intersected bucket. A bucket with no samples
+remains missing. A bucket with insufficient edge support, a reset or an unresolved drop is
+partial. Confirmed resets include the helper's lower bound. There is no interpolation.
+
+Each lean energy series includes an `energy` object.
+
+- `observed_wh` includes allocated Wh plus known unallocated Wh once. It is null if neither exists.
+- `unallocated_wh` is the sum of known gap amounts with both endpoints inside the request, or null.
+- `partial` indicates that at least one requested bucket lacks full coverage.
+- `leading_gap`, when present, contains `from` (UTC) and `wh` for the **whole** incoming gap
+  whose later reading is inside this request. No share is included in this request's totals.
+  Combine it once only when joining adjacent batches whose overall range contains both endpoints.
+  A reading at or beyond the exclusive end never contributes Wh to this request.
+
+The sidebar excludes open half hours from its requests. Grouping changes only the bars.
+The headline includes contained gap amounts and the breakdown identifies them separately.
+Untracked values require comparable complete intervals for a parent and its direct children.
+Compare totals only for identical bounds and refreshed data. Older consumers summing points
+alone will omit unallocated amounts.
 
 ## Resource bounds and errors
 

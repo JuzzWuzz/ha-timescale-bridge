@@ -101,8 +101,10 @@ async def sidebar(request, hass, hass_client, hass_access_token, database, sampl
                 await page.goto(origin + "/timescale-energy", wait_until="domcontentloaded")
             else:
                 await page.goto(origin + "/config", wait_until="domcontentloaded")
-                await page.locator('ha-sidebar a[href="/timescale-energy"]').click(timeout=12000)
+                await page.locator('ha-sidebar a[href="/timescale-energy"]').click()
             await playwright.expect(page).to_have_url(origin + "/timescale-energy")
+            # Wait for HA to mount the lazily loaded module before testing its controls.
+            await page.locator("timescale-energy-panel").wait_for(state="attached")
             yield page, origin, entry, received
             await page.evaluate(
                 """() => document.querySelector("home-assistant")?.hass?.connection?.close()"""
@@ -657,6 +659,7 @@ async def test_read_only_user_can_view_but_cannot_open_editor(sidebar, hass_read
         view = await reader.new_page()
         await view.goto(origin + "/timescale-energy?date=2026-11-16")
         panel = view.locator("timescale-energy-panel")
+        await panel.wait_for(state="attached")
         await playwright.expect(panel.locator(".headline")).to_have_text("7.2 kWh")
         await playwright.expect(panel.get_by_role("button", name="Configure meters")).to_have_count(
             0
@@ -1122,3 +1125,65 @@ async def test_compact_meter_tree_and_elapsed_coverage(sidebar, database):
     assert await table.evaluate("t => t.scrollWidth <= t.clientWidth")
     if shots:
         await table.screenshot(path=shots + "/mobile.png")
+
+
+async def test_lean_sidebar_gap_across_batches(sidebar, database):
+    """A seam gap is only held once in the containing calendar report."""
+    from datetime import timedelta
+
+    page, _, _, _ = sidebar
+    panel = page.locator("timescale-energy-panel")
+    nav = panel.get_by_role("navigation")
+    total = panel.locator(".headline")
+    await playwright.expect(total).to_have_text("No data")
+    await page.clock.set_fixed_time(datetime.fromisoformat("2026-12-05T12:00:00+02:00"))
+    seam = datetime.fromisoformat("2026-11-08T00:00:00+02:00")
+
+    async def points(query, series):
+        rows = []
+        for t in query.buckets():
+            root = series["id"] == 1
+            gap = root and t in (seam - timedelta(minutes=30), seam)
+            row = dict(
+                bucket_start=t,
+                count=10,
+                value=0,
+                supported=True,
+                reset=False,
+                gap=gap,
+                suspect_drop=False,
+                prior_time=None,
+                prior_wh=None,
+                unallocated=None,
+            )
+            if gap and t == seam:
+                row.update(value=15, reset=True)
+                if query.start == seam:
+                    row.update(prior_time=t - timedelta(minutes=20), prior_wh=60)
+                else:
+                    row.update(unallocated=60)
+            if gap and t < seam:
+                row.update(value=30)
+            rows.append(row)
+        return rows
+
+    database.points.side_effect = points
+    await choose_date(nav, "2026-11-08")
+    await playwright.expect(total).to_have_text("0.015 kWh · Partial")
+    await playwright.expect(panel.get_by_text("Counter reset", exact=False)).to_be_visible()
+    await playwright.expect(panel.get_by_text("unallocated", exact=False)).to_have_count(0)
+    await choose_period(nav, "week")
+    await playwright.expect(total).to_have_text("0.105 kWh · Partial")
+    # Synthetic adapter supplies the gap as a leading event only at batch seams.
+    await page.set_viewport_size({"width": 360, "height": 740})
+    await page.emulate_media(color_scheme="dark")
+    await choose_period(nav, "month")
+    await playwright.expect(total).to_have_text("0.105 kWh · Partial")
+    await playwright.expect(panel.get_by_text("0.06 kWh unallocated", exact=False)).to_be_visible()
+    bars = panel.locator(".chart-plot svg > g")
+    await playwright.expect(bars.nth(7)).to_have_attribute(
+        "aria-label", re.compile("0.015 kWh · Partial$")
+    )
+    await pick_option(panel.locator(".card-head ha-select"), "1")
+    await playwright.expect(total).to_have_text("0.105 kWh · Partial")
+    assert await panel.evaluate("p => p.scrollWidth <= p.clientWidth")

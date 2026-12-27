@@ -12,8 +12,16 @@ Bucket alignment uses `Africa/Johannesburg` as a system-specific query contract,
 browser timezone. The default interval/source policy is described in [the API](api.md). Weekly
 queries require an explicit half-hourly, hourly or daily resolution. Unaligned rollup ranges
 are rejected.
-Rollups return stored values; raw gauges use arithmetic mean, and raw energy uses Toolkit counter
-deltas within each bucket. Fewer than two raw energy observations return null/partial.
+Legacy rollups return stored values and legacy raw energy uses Toolkit counter deltas per
+bucket. Gauges retain their original stored or raw average paths on both schemas.
+
+On the lean schema all four canonical views must expose `energy_summary`. The half-hour
+column has type `public.energy_summary` and the others have type `public.energy_summary[]`.
+The scoped reader needs access to `public.energy_read`, `public.energy_concat` and, for raw
+presets, `public.energy_bucket_summary`. Verify the aggregate refresh horizon, internal
+gap tracking and historical baseline on the replica before cutover. A schema check cannot
+certify backfill completeness. Recheck corrected readings after refreshing each affected
+level. Changes to retained history can affect later totals.
 Missing buckets are null, observed zeros stay zero, and row presence never establishes completeness.
 No primary fallback, schema migrations or aggregate refreshes are performed.
 
@@ -24,6 +32,22 @@ boundary readings and deliberately sparse samples. Legacy bucket delta sums are 
 exact-boundary differences are 10 and 3. These figures demonstrate boundary/gap effects; they are
 not production measurements or a general energy-total algorithm. Counter resets, missing boundary
 samples and interpolation policy require separate validation.
+
+## Disposable lean reader check
+
+Use a local Docker engine and the test Python environment. This creates a fresh TimescaleDB
+container with a separate physical standby and synthetic fixtures. No DSN is accepted.
+Run from the repository root.
+
+```sh
+docker pull timescale/timescaledb:2.32.3-pg18
+PYTHONPATH=. /tmp/ha-bridge-tests/bin/python scripts/verify_lean_energy.py
+```
+
+The script runs the actual read-only bridge against the standby. It exercises materialized
+continuous aggregates and the supplied reader. The synthetic summary writer and higher-level
+compaction model the contract. They are test fixtures only. Runtime measurements cover
+loopback queries with four synthetic series and exclude the browser and production network.
 
 ## Sidebar batching checks
 

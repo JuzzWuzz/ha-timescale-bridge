@@ -12,7 +12,7 @@ from custom_components.timescale_bridge.model import BridgeError, Query
 @pytest.fixture
 def db():
     connection = AsyncMock()
-    connection.fetchval.return_value = True
+    connection.fetchval.side_effect = lambda sql, *args: "legacy" if args else True
     connection.transaction = MagicMock()
     connection.transaction.return_value.__aenter__ = AsyncMock()
     connection.transaction.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -31,7 +31,7 @@ async def test_readonly_and_bound_values(db, message, window):
     database, conn = db
     await database.points(Query.parse(message), {"id": 1, "metric": "energy"})
     conn.transaction.assert_called_once_with(readonly=True)
-    conn.fetchval.assert_awaited_once_with("SELECT pg_is_in_recovery()")
+    conn.fetchval.assert_any_await("SELECT pg_is_in_recovery()")
     sql, *args = conn.fetch.await_args.args
     assert "public.cagg_metrics_thirty_mins" in sql
     assert "device_metric_id = $1" in sql
@@ -41,7 +41,7 @@ async def test_readonly_and_bound_values(db, message, window):
 
 async def test_primary_fails_closed(db):
     database, conn = db
-    conn.fetchval.return_value = False
+    conn.fetchval.side_effect = lambda *_: False
     with pytest.raises(BridgeError) as error:
         await database.catalog(0, 200)
     assert error.value.code == "replica_required"
@@ -95,7 +95,7 @@ async def test_pool_single_target_and_failed_open_cleanup(db):
         assert kwargs["host"] == "replica.example"
         assert kwargs["max_size"] == 2
         assert kwargs["server_settings"]["default_transaction_read_only"] == "on"
-        conn.fetchval.return_value = False
+        conn.fetchval.side_effect = lambda *_: False
         with pytest.raises(BridgeError):
             await Database.open(config)
         database.pool.terminate.assert_called_once()
@@ -118,3 +118,59 @@ async def test_rolling_interval_uses_native_codec(db, message, preset, minutes, 
     assert "time_bucket($4::interval" in sql
     assert args == [1, query.start, query.end, timedelta(minutes=minutes), 2049]
     assert type(args[3]) is timedelta
+
+
+@pytest.mark.parametrize(
+    ("preset", "resolution", "span"),
+    [
+        ("day", "30m", 24),
+        ("week", "1h", 168),
+        ("month", "1d", 24),
+        ("year", "1mo", 720),
+        ("1h", "1m", 1),
+        ("3h", "2m", 3),
+        ("6h", "5m", 6),
+        ("12h", "15m", 12),
+    ],
+)
+async def test_canonical_reader_only(db, message, preset, resolution, span):
+    database, conn = db
+    conn.fetchval.side_effect = [True, "lean"]
+    start = Query.parse(message).start.replace(day=31, month=10)
+    query = Query.parse(
+        dict(
+            message,
+            preset=preset,
+            resolution=resolution,
+            start=start.isoformat(),
+            end=(start + timedelta(hours=span)).isoformat(),
+        )
+    )
+    await database.points(query, {"id": 1, "metric": "energy"})
+    sql, sid, low, high, bins, *edges = conn.fetch.await_args.args
+    assert (sid, low, high, bins) == (1, query.start, query.end, query.buckets())
+    assert edges[:4] == [start] * 4
+    assert sql.count("public.energy_read(") == 1
+    assert "counter_agg" not in sql and "_3 " not in sql
+    assert ("public.raw_metrics" in sql) == (span <= 12)
+    assert ("public.energy_bucket_summary" in sql) == (span <= 12)
+    assert edges[-1] == high + timedelta(minutes=30 if span <= 12 else 0)
+
+
+async def test_schema_rechecked_after_cutover_and_rollback(db, message):
+    database, conn = db
+    query = Query.parse(message)
+    conn.fetchval.side_effect = [True, "legacy", True, "lean", True, "incomplete", True, "legacy"]
+    meter = {"id": 1, "metric": "energy"}
+    await database.points(query, meter)
+    assert "bucket_start, value" in conn.fetch.await_args.args[0]
+    conn.fetch.side_effect = asyncpg.PostgresError("private reader failure")
+    with pytest.raises(BridgeError, match="Replica read failed"):
+        await database.points(query, meter)
+    assert "public.energy_read" in conn.fetch.await_args.args[0]
+    with pytest.raises(BridgeError, match="Inconsistent"):
+        await database.points(query, meter)
+    assert conn.fetch.await_count == 2
+    conn.fetch.side_effect = None
+    await database.points(query, meter)
+    assert "bucket_start, value" in conn.fetch.await_args.args[0]
